@@ -171,6 +171,13 @@ These are non-obvious and were verified live; the code comments hold the full de
   when a cost centre is fully claimed, and on some variations, so the log reflects manual marks only.
 - **Unclaimed cost centres omit `Claimed`.** On `jobs/` with `display=all`, a cost centre never invoiced has no
   `Claimed` block; treat it as 0% claimed. `invoices/` accepts `Jobs.ID=in(...)`.
+- **Per-item jobs have no cost-centre `Claimed`.** Their claims are on each item instead
+  (`Items.{Prebuilds,OneOffs,Labors,Catalogs,ServiceFees}[].Claimed.ToDate.Amount.ExTax`), which sum to the invoice
+  claims; Pending invoices count, credit notes don't. An invoice lists every cost centre on its job in `CostCenters`,
+  with `Claim.ExTax` 0 on the ones it didn't claim.
+- **Retention release invoices show full claims.** In the `invoices/` list a release is a `TaxInvoice` whose
+  `CostCenters[].Claim` equals the cost-centre totals. Detect it by `RetainageRebate[].ExTax > 0`. Fetch one at
+  `invoices/retainages/{id}`; the plain route 404s.
 - **Invoice sends are only visible in the log.** `logs/customerInvoices/` gets an `Emailed <recipients> Invoice no. N`
   line per send; `Message` takes a case-insensitive `%wildcard%` filter and combines with `CustomerInvoiceID=in(...)`.
   The `Sent to Client` status is no evidence of a send: Simpro sets it automatically when the invoice is viewed.

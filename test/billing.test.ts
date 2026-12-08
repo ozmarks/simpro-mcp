@@ -9,6 +9,8 @@ import {
   parseReference,
   summarizeSchedules,
   lastInvoicePerCostCenter,
+  isRetentionRelease,
+  itemClaimedToDate,
   unclaimed,
   shapeUnsentInvoices,
   buildUninvoicedReport,
@@ -75,11 +77,68 @@ test("summarizeSchedules applies cutoff, from and staff exclusion per cost centr
 
 test("lastInvoicePerCostCenter takes the latest date, from arrays or fanned-out rows", () => {
   const m = lastInvoicePerCostCenter([
-    { ID: 1, DateIssued: "2026-09-30", CostCenters: [{ ID: 10 }, { ID: 11 }] },
-    { ID: 2, DateIssued: "2026-11-01", CostCenters: { ID: 10 } },
+    { ID: 1, DateIssued: "2026-09-30", CostCenters: [{ ID: 10, Claim: { ExTax: 50 } }, { ID: 11, Claim: { ExTax: 20 } }] },
+    { ID: 2, DateIssued: "2026-11-01", CostCenters: { ID: 10, Claim: { ExTax: 30 } } },
   ]);
   assert.deepEqual(m.get(10), { date: "2026-11-01", invoiceID: 2 });
   assert.deepEqual(m.get(11), { date: "2026-09-30", invoiceID: 1 });
+});
+
+test("lastInvoicePerCostCenter ignores cost centres an invoice lists with no claim", () => {
+  const m = lastInvoicePerCostCenter([
+    { ID: 1, DateIssued: "2026-09-30", CostCenters: [{ ID: 10, Claim: { ExTax: 500 } }, { ID: 11, Claim: { ExTax: 0 } }] },
+    { ID: 2, DateIssued: "2026-11-01", CostCenters: [{ ID: 10, Claim: { ExTax: 0 } }, { ID: 11 }] },
+  ]);
+  assert.deepEqual(m.get(10), { date: "2026-09-30", invoiceID: 1 });
+  assert.equal(m.has(11), false);
+});
+
+test("lastInvoicePerCostCenter skips retention release invoices", () => {
+  const release = {
+    ID: 3,
+    DateIssued: "2026-12-01",
+    RetainageRebate: [{ JobID: 1, ExTax: 4736.83 }],
+    CostCenters: [{ ID: 10, Claim: { ExTax: 9000 } }],
+  };
+  assert.equal(isRetentionRelease(release), true);
+  assert.equal(isRetentionRelease({ RetainageRebate: [{ ExTax: 0 }] }), false);
+  assert.equal(isRetentionRelease({}), false);
+  const m = lastInvoicePerCostCenter([
+    { ID: 1, DateIssued: "2026-09-30", RetainageRebate: [{ ExTax: 0 }], CostCenters: [{ ID: 10, Claim: { ExTax: 500 } }] },
+    release,
+  ]);
+  assert.deepEqual(m.get(10), { date: "2026-09-30", invoiceID: 1 });
+});
+
+test("itemClaimedToDate sums Claimed across the five item types", () => {
+  const cc = {
+    Items: {
+      Prebuilds: [{ Claimed: { ToDate: { Amount: { ExTax: 160 } } } }, { Claimed: { ToDate: { Amount: { ExTax: 0 } } } }],
+      OneOffs: [{ Claimed: { ToDate: { Amount: { ExTax: 1250 } } } }],
+      Catalogs: [{ Claimed: { ToDate: { Amount: { ExTax: -10 } } } }],
+      Labors: [],
+      ServiceFees: [{ Claimed: { ToDate: { Amount: { ExTax: 40 } } } }],
+    },
+  };
+  assert.equal(itemClaimedToDate(cc), 1440);
+  assert.equal(itemClaimedToDate({ Items: { Prebuilds: [{ ID: 1 }] } }), undefined);
+  assert.equal(itemClaimedToDate({}), undefined);
+});
+
+test("unclaimed falls back to item claims on a per-item cost centre", () => {
+  const cc = {
+    Total: { ExTax: 1000 },
+    Items: {
+      Prebuilds: [{ Claimed: { ToDate: { Amount: { ExTax: 600 } } } }],
+      OneOffs: [{ Claimed: { ToDate: { Amount: { ExTax: 0 } } } }],
+    },
+  };
+  assert.deepEqual(unclaimed(cc), { total: 1000, claimedPercent: 60, remaining: 400 });
+  // A cost-centre Claimed block wins over the items.
+  assert.deepEqual(
+    unclaimed({ ...cc, Claimed: { ToDate: { Percent: 100, Amount: { ExTax: 1000 } }, Remaining: { Amount: { ExTax: 0 } } } }),
+    { total: 1000, claimedPercent: 100, remaining: 0 },
+  );
 });
 
 test("unclaimed treats a missing Claimed block as fully unclaimed", () => {
@@ -133,7 +192,7 @@ test("buildUninvoicedReport lists scheduled cost centres with unclaimed value", 
       ],
     ],
   ]);
-  const invoices = [{ ID: 900, DateIssued: "2026-10-01", CostCenters: [{ ID: 10 }] }];
+  const invoices = [{ ID: 900, DateIssued: "2026-10-01", CostCenters: [{ ID: 10, Claim: { ExTax: 100 } }] }];
   const r = buildUninvoicedReport(jobRows, schedules, invoices, { cutoff: "2026-10-30", asOf: "2026-11-10" });
   assert.deepEqual(r.summary, { jobs: 1, costCenters: 1, unclaimedExTax: 1000, byFlag: { scheduled: 1, markedComplete: 0 } });
   const [job] = r.jobs;
@@ -179,7 +238,7 @@ test("buildUninvoicedReport flags marked-complete cost centres without schedules
   ];
   const schedules = new Map([[1, [{ Date: "2026-10-20", Reference: "1-11", TotalHours: 2 }]]]);
   const markedComplete = new Map([[10, { on: "2026-10-15", by: "A" }], [11, { on: "2026-10-21" }]]);
-  const invoices = [{ ID: 900, DateIssued: "2026-10-16", CostCenters: [{ ID: 10 }] }];
+  const invoices = [{ ID: 900, DateIssued: "2026-10-16", CostCenters: [{ ID: 10, Claim: { ExTax: 200 } }] }];
   const opts = { cutoff: "2026-10-30", asOf: "2026-11-10", markedComplete };
 
   const both = buildUninvoicedReport(jobRows, schedules, invoices, opts);

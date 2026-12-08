@@ -80,6 +80,7 @@ function withLevelIds(record: unknown, split: string[][]): string[][] {
 export function selectRecord(record: unknown, fields: string[]): Row[] {
   const requested = fields.map((f) => f.split("."));
   const split = withLevelIds(record, requested);
+  // Stable sort: among equally deep fields, the first named is the spine.
   const spine = split.slice().sort((a, b) => arrayDepth(record, b) - arrayDepth(record, a))[0] ?? [];
 
   const spineHasArray = arrayDepth(record, spine) > 0;
@@ -105,6 +106,52 @@ export function selectRecord(record: unknown, fields: string[]): Row[] {
   // zero rows (the record genuinely has no elements at that depth), not a phantom record row.
   if (indexChains.length === 0 && !spineHasArray) indexChains.push([]);
 
+  // Prefixes (e.g. "Sections", "Sections.CostCenters") where the spine passes through an array. A field
+  // is indexed by the fan-out chain only at these arrays; any other array it passes through is a sibling.
+  const spineArrays = new Set<string>();
+  {
+    let node: unknown = record;
+    for (let i = 0; i < spine.length - 1; i++) {
+      node = (node as Record<string, unknown> | null | undefined)?.[spine[i]];
+      if (Array.isArray(node)) {
+        spineArrays.add(spine.slice(0, i + 1).join("."));
+        node = node[0];
+      }
+    }
+  }
+
+  // Split each field at the first array it passes through that isn't on the spine. Fields under the same
+  // sibling array are grouped so that array comes back whole, as one array of the selected sub-fields.
+  type Plan = { parts: string[] } | { prefix: string[]; sub: string[][] };
+  const plans: Plan[] = [];
+  const siblings = new Map<string, { prefix: string[]; sub: string[][] }>();
+  for (const parts of split) {
+    let node: unknown = record;
+    let cut = -1;
+    for (let i = 0; i < parts.length - 1; i++) {
+      node = (node as Record<string, unknown> | null | undefined)?.[parts[i]];
+      if (Array.isArray(node)) {
+        if (!spineArrays.has(parts.slice(0, i + 1).join("."))) {
+          cut = i;
+          break;
+        }
+        node = node[0];
+      }
+    }
+    if (cut < 0) {
+      plans.push({ parts });
+      continue;
+    }
+    const key = parts.slice(0, cut + 1).join(".");
+    let group = siblings.get(key);
+    if (!group) {
+      group = { prefix: parts.slice(0, cut + 1), sub: [] };
+      siblings.set(key, group);
+      plans.push(group);
+    }
+    group.sub.push(parts.slice(cut + 1));
+  }
+
   const resolve = (parts: string[], chain: number[]): unknown => {
     let node: unknown = record;
     let ci = 0;
@@ -123,9 +170,31 @@ export function selectRecord(record: unknown, fields: string[]): Row[] {
 
   return indexChains.map((chain) => {
     const row: Row = {};
-    for (const parts of split) setPath(row, parts, resolve(parts, chain));
+    for (const plan of plans) {
+      if ("parts" in plan) setPath(row, plan.parts, resolve(plan.parts, chain));
+      else setPath(row, plan.prefix, project(resolve(plan.prefix, chain), plan.sub));
+    }
     return row;
   });
+}
+
+// Narrow a node to the given sub-paths without fanning out: arrays map element-wise and come back whole.
+function project(node: unknown, paths: string[][]): unknown {
+  if (paths.some((p) => p.length === 0)) return node;
+  if (Array.isArray(node)) return node.map((el) => project(el, paths));
+  if (node === null || typeof node !== "object") return undefined;
+  const groups = new Map<string, string[][]>();
+  for (const [head, ...rest] of paths) {
+    const g = groups.get(head);
+    if (g) g.push(rest);
+    else groups.set(head, [rest]);
+  }
+  const out: Row = {};
+  for (const [head, rest] of groups) {
+    const v = project((node as Row)[head], rest);
+    if (v !== undefined) out[head] = v;
+  }
+  return out;
 }
 
 export function selectRecords(records: unknown[], fields: string[]): Row[] {
