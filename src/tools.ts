@@ -87,6 +87,26 @@ export function aliasArg<T extends z.ZodTypeAny>(schema: T, name: string): z.Zod
   return schema.optional().describe(`Deprecated alias of ${name}; will be removed in a future version.`) as z.ZodOptional<T>;
 }
 
+// The SDK wraps a raw input shape in a plain z.object(), which silently strips keys it doesn't know. A
+// misnamed argument (e.g. `params` for `query`) then vanishes and the call runs unfiltered, returning
+// plausible but wrong data. Strict objects reject it instead, naming the arguments the tool accepts,
+// and advertise additionalProperties: false in tools/list. Aliases are in the shape, so they still pass.
+export function strictInput<S extends z.ZodRawShape>(shape: S): z.ZodObject<S, "strict"> {
+  const accepted = Object.keys(shape);
+  return z
+    .object(shape, {
+      errorMap: (issue, ctx) =>
+        issue.code === "unrecognized_keys"
+          ? {
+              message:
+                `Unknown argument${issue.keys.length > 1 ? "s" : ""}: ${issue.keys.join(", ")}. ` +
+                (accepted.length ? `This tool accepts: ${accepted.join(", ")}.` : "This tool takes no arguments."),
+            }
+          : { message: ctx.defaultError },
+    })
+    .strict();
+}
+
 function okWithBudget(data: unknown, maxBytes = Number.POSITIVE_INFINITY, doLean = false) {
   const cleaned = doLean ? applyLean(cleanRichText(data)) : cleanRichText(data);
   const text = cleaned === undefined ? JSON.stringify({ success: true }) : JSON.stringify(cleaned);
@@ -290,6 +310,14 @@ export function registerTools(
   cfg: Config,
   versionChecker?: VersionChecker,
 ): void {
+  // Every tool registers through here so its input schema is strict (see strictInput).
+  const register = ((name: string, config: { inputSchema?: z.ZodRawShape }, cb: unknown) =>
+    server.registerTool(
+      name,
+      { ...config, inputSchema: config.inputSchema && strictInput(config.inputSchema) },
+      cb as never,
+    )) as unknown as typeof server.registerTool;
+
   const defaultPageSize = cfg.defaultPageSize;
   const uploads = sharedUploadStore({ maxUploadBytes: cfg.maxUploadBytes, memoryBytes: cfg.uploadMemoryBytes });
 
@@ -338,7 +366,7 @@ export function registerTools(
     return ok(writeReceipt(summarizeBulk(body), resourceId));
   };
 
-  server.registerTool(
+  register(
     "find_work",
     {
       title: "Find Work (Jobs/Quotes)",
@@ -376,7 +404,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "get_work",
     {
       title: "Get Work (Job/Quote)",
@@ -398,7 +426,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "create_work",
     {
       title: "Create Work (Job/Quote)",
@@ -435,7 +463,7 @@ export function registerTools(
   );
 
   // Only the work-level display=all read inlines the full Items tree; the costCenters collection does not (verified live).
-  server.registerTool(
+  register(
     "get_breakdown",
     {
       title: "Get Breakdown",
@@ -479,7 +507,7 @@ export function registerTools(
       .describe("catalog | labor | oneOff | prebuild | serviceFee | stock | asset."),
   };
 
-  server.registerTool(
+  register(
     "list_line_items",
     {
       title: "List Line Items",
@@ -522,7 +550,7 @@ export function registerTools(
     }),
   ]);
 
-  server.registerTool(
+  register(
     "manage_line_items",
     {
       title: "Manage Line Items",
@@ -592,7 +620,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "convert_work",
     {
       title: "Convert / Create From",
@@ -622,7 +650,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "duplicate_work",
     {
       title: "Duplicate Work (Job/Quote)",
@@ -650,7 +678,7 @@ export function registerTools(
     }),
   );
 
-  server.registerTool(
+  register(
     "start_attachment_upload",
     {
       title: "Start Attachment Upload",
@@ -687,7 +715,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "upload_attachment_chunk",
     {
       title: "Upload Attachment Chunk",
@@ -711,7 +739,7 @@ export function registerTools(
     }),
   );
 
-  server.registerTool(
+  register(
     "finish_attachment_upload",
     {
       title: "Finish Attachment Upload",
@@ -733,7 +761,7 @@ export function registerTools(
     }),
   );
 
-  server.registerTool(
+  register(
     "attachment_upload_status",
     {
       title: "Attachment Upload Status",
@@ -754,7 +782,7 @@ export function registerTools(
     }),
   );
 
-  server.registerTool(
+  register(
     "find_customers",
     {
       title: "Find Customers",
@@ -792,7 +820,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "get_customer",
     {
       title: "Get Customer",
@@ -820,7 +848,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "find_materials",
     {
       title: "Find Materials (catalog + prebuilds)",
@@ -910,7 +938,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "customer_aged_receivables",
     {
       title: "Customer Aged Receivables",
@@ -938,7 +966,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "find_unsent_invoices",
     {
       title: "Find Unsent Invoices",
@@ -1002,7 +1030,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "find_uninvoiced_work",
     {
       title: "Find Uninvoiced Work",
@@ -1166,7 +1194,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "staff_schedule",
     {
       title: "Staff Schedule",
@@ -1196,7 +1224,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "customer_overview",
     {
       title: "Customer Overview",
@@ -1246,7 +1274,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "find_operation",
     {
       title: "Find Simpro Operation",
@@ -1289,7 +1317,7 @@ export function registerTools(
     }),
   );
 
-  server.registerTool(
+  register(
     "describe_operation",
     {
       title: "Describe Simpro Operation",
@@ -1327,7 +1355,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "simpro_api_get",
     {
       title: "Simpro API GET",
@@ -1361,7 +1389,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "query_collection",
     {
       title: "Query Collection (multi-record field select)",
@@ -1416,7 +1444,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "describe_collection",
     {
       title: "Describe Collection Fields",
@@ -1483,7 +1511,7 @@ export function registerTools(
     .min(1, "path is empty. Use find_operation to get the endpoint path.")
     .describe("Endpoint path. Catalog form with {companyID} (auto-filled) or a concrete /api/v1.0/... path.");
 
-  server.registerTool(
+  register(
     "simpro_api_post",
     {
       title: "Simpro API POST / PATCH (write)",
@@ -1506,7 +1534,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "simpro_api_put",
     {
       title: "Simpro API PUT (write)",
@@ -1528,7 +1556,7 @@ export function registerTools(
     },
   );
 
-  server.registerTool(
+  register(
     "simpro_api_delete",
     {
       title: "Simpro API DELETE (write)",

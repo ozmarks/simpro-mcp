@@ -105,8 +105,18 @@ function decodeSealKey(raw: string): Buffer {
   return key;
 }
 
-function resolveStateDir(): string {
-  if (existsSync("/data")) return "/data";
+// Where the broker seal key, DCR store and stdio token cache live. SIMPRO_STATE_DIR wins (the Dockerfile
+// sets it to /data). Without it, /data is used only inside a container: a host can have an unrelated
+// /data (a mounted disk), and treating that as ours hides the package-root token cache and forces a
+// fresh browser login.
+export function resolveStateDir(
+  env: NodeJS.ProcessEnv = process.env,
+  exists: (p: string) => boolean = existsSync,
+): string {
+  const explicit = env.SIMPRO_STATE_DIR?.trim();
+  if (explicit) return explicit;
+  const inContainer = exists("/.dockerenv") || exists("/run/.containerenv");
+  if (inContainer && exists("/data")) return "/data";
   return join(dirname(fileURLToPath(import.meta.url)), "..");
 }
 
