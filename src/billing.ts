@@ -159,17 +159,27 @@ export function summarizeSchedules(
   return out;
 }
 
-// Latest invoice DateIssued per cost centre, from invoice rows carrying CostCenters[].ID.
+// A retention release invoice. Live: in the invoices/ list its CostCenters[].Claim carries the full
+// cost-centre totals although it only releases retention, so it can't be read as a claim.
+export function isRetentionRelease(inv: AnyRec): boolean {
+  const rr = Array.isArray(inv.RetainageRebate) ? inv.RetainageRebate : inv.RetainageRebate ? [inv.RetainageRebate] : [];
+  return rr.some((r: AnyRec) => (Number(r?.ExTax) || 0) > 0);
+}
+
+// Latest invoice DateIssued per cost centre, from invoice rows carrying CostCenters[].ID and
+// CostCenters[].Claim.ExTax. Live: an invoice lists every cost centre on its job, with Claim 0 on the
+// ones it didn't claim, so only a positive claim counts. Retention releases are skipped.
 export function lastInvoicePerCostCenter(invoices: AnyRec[]): Map<number, { date: string; invoiceID: number }> {
   const out = new Map<number, { date: string; invoiceID: number }>();
   for (const inv of invoices) {
     const date = inv.DateIssued ? String(inv.DateIssued) : undefined;
     // Accept the raw array or a fanned-out row (one cost centre object per row).
     const ccs = Array.isArray(inv.CostCenters) ? inv.CostCenters : inv.CostCenters ? [inv.CostCenters] : [];
-    if (!date) continue;
+    if (!date || isRetentionRelease(inv)) continue;
     for (const cc of ccs) {
       const id = Number(cc?.ID);
       if (!Number.isFinite(id)) continue;
+      if (!((Number(cc?.Claim?.ExTax) || 0) > 0)) continue;
       const cur = out.get(id);
       if (!cur || date > cur.date) out.set(id, { date, invoiceID: Number(inv.ID) });
     }
@@ -177,11 +187,34 @@ export function lastInvoicePerCostCenter(invoices: AnyRec[]): Map<number, { date
   return out;
 }
 
-// Unclaimed ex-tax value of a cost centre. Simpro omits Claimed on a cost centre that has never been
-// claimed, so a missing block means the whole total is unclaimed.
+// Item arrays under a cost centre's Items that carry a per-item Claimed block (jobs invoiced per item).
+export const ITEM_CLAIM_TYPES = ["Prebuilds", "OneOffs", "Labors", "Catalogs", "ServiceFees"] as const;
+
+// Claimed-to-date ex tax summed over a cost centre's items, or undefined when no item carries Claimed.
+// Live: matches the sum of invoice claims to the cent; Pending invoices count, credit notes don't.
+export function itemClaimedToDate(cc: AnyRec): number | undefined {
+  let sum = 0;
+  let seen = false;
+  for (const t of ITEM_CLAIM_TYPES) {
+    const items = cc?.Items?.[t];
+    if (!Array.isArray(items)) continue;
+    for (const it of items) {
+      const amt = it?.Claimed?.ToDate?.Amount?.ExTax;
+      if (amt == null) continue;
+      seen = true;
+      sum += Number(amt) || 0;
+    }
+  }
+  return seen ? sum : undefined;
+}
+
+// Unclaimed ex-tax value of a cost centre. Progress and tax-invoice jobs carry a cost-centre Claimed
+// block; per-item jobs don't, and their claims are read from the items instead. With neither, the
+// cost centre has never been claimed and the whole total is unclaimed.
 export function unclaimed(cc: AnyRec): { total: number; claimedPercent: number; remaining: number } {
   const total = Number(cc?.Total?.ExTax) || 0;
-  const claimed = cc?.Claimed;
+  const itemClaimed = cc?.Claimed ? undefined : itemClaimedToDate(cc);
+  const claimed = cc?.Claimed ?? (itemClaimed !== undefined ? { ToDate: { Amount: { ExTax: itemClaimed } } } : undefined);
   const remainingAmt = claimed?.Remaining?.Amount?.ExTax;
   const toDateAmt = Number(claimed?.ToDate?.Amount?.ExTax) || 0;
   const remaining = remainingAmt != null ? Number(remainingAmt) || 0 : total - toDateAmt;

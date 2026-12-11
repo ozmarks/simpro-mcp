@@ -116,7 +116,7 @@ export function footgunHint(e: SimproFieldError): string | undefined {
   const message = e.message ?? "";
   // Live: POSTing SellPrice.ExTax → path "/SellPrice/ExTax", message "This API Column does not allow POST requests."
   if (path.includes("sellprice")) {
-    return "SellPrice is a read-only shape ({ ExTax, IncTax }) and can't be written. To set a one-off's price, send SellPriceExDiscount (a number) for an exact sell, or EstimatedCost + Markup.";
+    return "SellPrice as an object ({ ExTax, IncTax }) is the read shape and is rejected on writes. SellPrice as a plain number is deprecated but still accepted. To set a one-off's price, prefer SellPriceExDiscount (a number) for an exact sell, or EstimatedCost + Markup.";
   }
   // Live: "This quote is currently locked by Jane Citizen. Please try again later."
   const lock = message.match(/currently locked by ([^.]+)/i);
@@ -202,11 +202,20 @@ export function summarizeBulk(body: unknown): unknown {
   };
   if (failed.length) {
     summary.failures = failed.map((r) => {
-      const errors = (r.body as { errors?: SimproFieldError[] } | undefined)?.errors;
+      // Live: a failed item's body arrives as a JSON string, not an object.
+      let itemBody: unknown = r.body;
+      if (typeof itemBody === "string") {
+        try {
+          itemBody = JSON.parse(itemBody);
+        } catch {
+          // leave the raw string
+        }
+      }
+      const errors = (itemBody as { errors?: SimproFieldError[] } | undefined)?.errors;
       return {
         batchId: r.headers?.["Batch-ID"],
         status: r.status,
-        errors: errors?.length ? formatFieldErrors(errors) : r.body,
+        errors: Array.isArray(errors) && errors.length ? formatFieldErrors(errors) : itemBody,
       };
     });
   }
@@ -334,14 +343,14 @@ export function registerTools(
     {
       title: "Find Work (Jobs/Quotes)",
       description:
-        "Search or browse jobs or quotes. `keywords` matches the Name; `filters` narrows server-side and supports operators like gt()/between()/in() and nested columns (Customer.ID). Returns one page as { rows, pagination: { page, totalPages, totalRows } }; request later pages with `page`. Returns a lean column set; `columns` adds more (a large pageSize with many columns can exceed the response budget — keep one or the other modest).",
+        "Search or browse jobs or quotes. `keywords` matches the Name; `filters` narrows server-side and supports operators like gt()/between()/in() and nested columns (Customer.ID). Returns one page as { rows, pagination: { page, totalPages, totalRows } }; request later pages with `page`. Returns a lean column set; `columns` adds more (a large pageSize with many columns can exceed the response budget — keep one or the other modest). Simpro can't filter or sort by total.",
       inputSchema: {
         entity: entityArg,
         keywords: z.string().optional().describe("Free-text to match on the work Name (e.g. 'Croydon'). Applied internally as a wildcard Name filter; this is plain text, not a Simpro search scheme."),
         filters: z
           .record(z.union([z.string(), z.number(), z.boolean()]))
           .optional()
-          .describe("Server-side column filters { Column: value }, e.g. { Stage: 'InProgress', Total: 'gt(5000)' }. Quote stages: InProgress | Complete | Approved. Job stages: Pending | Progress | Complete | Invoiced | Archived."),
+          .describe("Server-side column filters { Column: value }, e.g. { Stage: 'InProgress' }. Quote stages: InProgress | Complete | Approved. Job stages: Pending | Progress | Complete | Invoiced | Archived."),
         matchScheme: matchSchemeArg,
         columns: z.array(z.string()).optional().describe("Columns to return (omit for default)."),
         page: z.number().int().positive().optional(),
@@ -433,7 +442,7 @@ export function registerTools(
       description:
         "Get a job/quote's structure in one call: every section with its cost centers. Each cost center carries an `itemCounts` map (e.g. { prebuild: 4 }) showing how many line items of each type it holds — call list_line_items once per populated type instead of probing all seven. " +
         "Pass items:true to also get every cost center's line items inline from the same call (each with its ID, description, qty and sell price) — use this to scan many cost centers or quotes without a list_line_items call each. " +
-        "Inline items don't include PartNo, EstimatedCost or other cost fields; read those with list_line_items.",
+        "Inline items carry ID, the linked item (with PartNo for catalog and prebuild lines), qty, discount and sell price. Catalog lines also carry BasePrice and Markup. For a one-off's or labour line's cost (EstimatedCost, LaborRate), use list_line_items.",
       inputSchema: {
         entity: entityArg,
         id: z.number().int().positive().describe("The job/quote Simpro ID."),
@@ -523,7 +532,7 @@ export function registerTools(
         "add — required fields per type: " +
         ITEM_TYPE_KEYS.map((k) => `${k}: ${ITEM_TYPES[k].createHint}`).join("; ") +
         ". The catalog/labor/prebuild anchor fields take a numeric ID; find_materials resolves a catalog or prebuild ID from a name or part number. " +
-        "update — PATCH by the line's own itemID (from list_line_items); only the fields you pass change. Qty via fields.Total ({ Qty }); a oneOff's sell price via fields.SellPriceExDiscount (number), never SellPrice: { ExTax }. " +
+        "update — PATCH by the line's own itemID (from list_line_items); only the fields you pass change. Qty via fields.Total ({ Qty }); a oneOff's sell price via fields.SellPriceExDiscount (number). SellPrice as a number is deprecated but works; the SellPrice: { ExTax } object form is rejected. " +
         "To change which catalog/labor/prebuild a line points at, delete it and add the new one. " +
         "asset lines can't be updated and stock lines can't be deleted; such ops are rejected before anything is written. " +
         "To raise the qty of a line that already exists, update its Total.Qty rather than adding the item again (an add always creates a new line). " +
@@ -1061,6 +1070,9 @@ export function registerTools(
             "Sections.CostCenters.Name",
             "Sections.CostCenters.Total.ExTax",
             "Sections.CostCenters.Claimed",
+            // Per-item jobs have no cost-centre Claimed block; their claims are on each item. Taken whole:
+            // selecting into the item arrays would make one of them the fan-out spine.
+            "Sections.CostCenters.Items",
           ],
           { filters: jobFilters, allPages: true },
         );
@@ -1113,10 +1125,12 @@ export function registerTools(
         const invoiceJobIDs = [...new Set([...scheduledJobIDs, ...completeJobIDs])];
         const invoices: Array<Record<string, unknown>> = [];
         await mapLimit(chunk(invoiceJobIDs, 100), 2, async (batch) => {
-          const { rows } = await fetchProjected(client, "invoices/", ["ID", "DateIssued", "CostCenters.ID"], {
-            filters: { "Jobs.ID": `in(${batch.join(",")})` },
-            allPages: true,
-          });
+          const { rows } = await fetchProjected(
+            client,
+            "invoices/",
+            ["ID", "DateIssued", "CostCenters.ID", "CostCenters.Claim.ExTax", "RetainageRebate.ExTax"],
+            { filters: { "Jobs.ID": `in(${batch.join(",")})` }, allPages: true },
+          );
           invoices.push(...rows);
         });
 
@@ -1187,8 +1201,10 @@ export function registerTools(
     {
       title: "Customer Overview",
       description:
-        "A one-call profile of a customer: their details, open quotes, open jobs, and outstanding receivables total. " +
-        "Collapses several reads into a single response.",
+        "A one-call profile of a customer: their details, open quotes, open jobs, and receivables. " +
+        "Collapses several reads into a single response. " +
+        "receivables.accountBalance is Simpro's AmountOwing for the customer; receivables.unpaidInvoicesTotal sums the balance due on their unpaid invoices. " +
+        "The two can differ: accountBalance includes credits and overpayments sitting on paid invoices, and excludes invoices that aren't approved yet.",
       inputSchema: {
         customerID: z.number().int().positive().describe("Customer ID."),
       },
@@ -1200,7 +1216,7 @@ export function registerTools(
         const customer = await getCustomerAny(client, customerID);
         const workFields = ["ID", "Name", "Stage", "Status", "Total.ExTax", "DateIssued"];
         const openQuotes = await fetchProjected(client, "quotes/", workFields, {
-          filters: { "Customer.ID": customerID, Stage: "in(InProgress,Complete)" },
+          filters: { "Customer.ID": customerID, Stage: "in(InProgress,Complete)", IsClosed: false },
           pageSize: 50,
         });
         const openJobs = await fetchProjected(client, "jobs/", workFields, {
@@ -1212,11 +1228,17 @@ export function registerTools(
           allPages: true,
         });
         const outstanding = unpaid.reduce((s, i) => s + (Number((i.Total as any)?.BalanceDue) || 0), 0);
+        // AmountOwing moves into receivables under a label so it isn't read bare next to the unpaid total.
+        const { AmountOwing, ...customerRest } = (customer ?? {}) as Record<string, unknown>;
         return ok({
-          customer,
+          customer: customerRest,
           openQuotes,
           openJobs,
-          receivables: { unpaidInvoices: unpaid.length, outstandingBalance: round2(outstanding) },
+          receivables: {
+            ...(AmountOwing !== undefined ? { accountBalance: AmountOwing } : {}),
+            unpaidInvoices: unpaid.length,
+            unpaidInvoicesTotal: round2(outstanding),
+          },
         });
       } catch (e) {
         return fail(e);
@@ -1320,7 +1342,7 @@ export function registerTools(
           .trim()
           .min(1, "path is empty. Use find_operation to get the endpoint path.")
           .describe("Endpoint path. Catalog form with {companyID} (auto-filled) or a concrete /api/v1.0/... path."),
-        query: z.record(z.unknown()).optional().describe("Query params (columns, pageSize, page, orderby, and exact/operator column filters like { Total: 'gt(5000)' }). `search` here is the match scheme 'all'/'any' only, not free text."),
+        query: z.record(z.unknown()).optional().describe("Query params (columns, pageSize, page, orderby, and exact/operator column filters like { Stage: 'in(Progress,Complete)' }). `search` here is the match scheme 'all'/'any' only, not free text."),
         keywords: z.string().optional().describe("Free text to match. Requires keywordColumns. Wrapped as %keywords% on each named column; multiple columns default to OR (search=any)."),
         keywordColumns: z.array(z.string()).optional().describe("Column(s) the keywords match against — e.g. ['Name'] or ['GivenName','FamilyName']. You pick these; the passthrough can't know a resource's 'name' column."),
       },
@@ -1348,6 +1370,7 @@ export function registerTools(
         "Fields are full paths from the record root, e.g. 'Total.ExTax' or 'Sections.CostCenters.Total.ExTax'. " +
         "A path into an array fans the record out to one row per leaf-most element; rows come back nested, with record-level fields repeated and each array level carrying its own ID. " +
         "Naming an array itself (e.g. 'Blocks') returns the whole array as one value without fanning out. " +
+        "Only the path through the most arrays fans out. Fields under a sibling array (e.g. 'Jobs.ID' next to 'CostCenters.ID' on invoices) come back on every row as an array of the selected sub-fields. When two arrays are equally deep, the one named first in fields fans out. " +
         "Returns one page as { collection, rows, pagination }. " +
         "The cost/margin `Totals` object exists only at the record top level, not inside Sections/CostCenters; for per-cost-centre cost or margin, read each cost centre directly.",
       inputSchema: {

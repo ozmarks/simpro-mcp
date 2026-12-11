@@ -165,3 +165,45 @@ test("describeRecord handles null and empty arrays without throwing", () => {
   assert.equal(byPath["Tags"].type, "array");
   assert.equal(byPath["Tags"].array, true);
 });
+
+test("sibling arrays: only the spine fans out, a sibling array comes back whole (#28)", () => {
+  // Two arrays at the same depth: the first one named in fields is the spine.
+  const one = selectRecords([{ ID: 1, Jobs: [{ ID: 10 }], CostCenters: [{ ID: 100 }, { ID: 101 }, { ID: 102 }] }], [
+    "ID",
+    "CostCenters.ID",
+    "Jobs.ID",
+  ]);
+  assert.equal(one.length, 3);
+  assert.deepEqual(one.map((r) => (r.CostCenters as { ID: number }).ID), [100, 101, 102]);
+  for (const r of one) assert.deepEqual(r.Jobs, [{ ID: 10 }]);
+
+  const two = selectRecords([{ ID: 1, Jobs: [{ ID: 10 }, { ID: 11 }], CostCenters: [{ ID: 100 }] }], [
+    "ID",
+    "CostCenters.ID",
+    "Jobs.ID",
+  ]);
+  assert.deepEqual(two, [{ ID: 1, CostCenters: { ID: 100 }, Jobs: [{ ID: 10 }, { ID: 11 }] }]);
+
+  // Original repro order (Jobs named first): Jobs fans out and no cost centre is lost.
+  const swapped = selectRecords([{ ID: 1, Jobs: [{ ID: 10 }], CostCenters: [{ ID: 100 }, { ID: 101 }, { ID: 102 }] }], [
+    "ID",
+    "Jobs.ID",
+    "CostCenters.ID",
+  ]);
+  assert.deepEqual(swapped, [{ ID: 1, Jobs: { ID: 10 }, CostCenters: [{ ID: 100 }, { ID: 101 }, { ID: 102 }] }]);
+});
+
+test("sibling arrays keep several selected sub-fields together per element", () => {
+  const rows = selectRecord(
+    {
+      ID: 1,
+      RetainageRebate: [{ JobID: 5, ExTax: 0, IncTax: 0 }],
+      CostCenters: [{ ID: 100, Claim: { ExTax: 50, IncTax: 55 } }, { ID: 101, Claim: { ExTax: 0 } }],
+    },
+    ["ID", "CostCenters.ID", "CostCenters.Claim.ExTax", "RetainageRebate.ExTax", "RetainageRebate.JobID"],
+  );
+  assert.deepEqual(rows, [
+    { ID: 1, CostCenters: { ID: 100, Claim: { ExTax: 50 } }, RetainageRebate: [{ ExTax: 0, JobID: 5 }] },
+    { ID: 1, CostCenters: { ID: 101, Claim: { ExTax: 0 } }, RetainageRebate: [{ ExTax: 0, JobID: 5 }] },
+  ]);
+});

@@ -39,7 +39,7 @@ function resolveRef(ref) {
 }
 
 // Compact a Swagger schema to the fields an agent needs: type, required, enum, format,
-// and ID-hint descriptions ("ID of a customer"). $refs are followed once so the shape
+// ID-hint descriptions ("ID of a customer") and deprecation notes. $refs are followed once so the shape
 // is inlined; nesting is capped so a deep tree can't blow up. Prose/examples/patterns
 // are dropped.
 function compact(schema, depth = 0, seen = new Set()) {
@@ -58,7 +58,8 @@ function compact(schema, depth = 0, seen = new Set()) {
   if (schema.format) out.format = schema.format;
 
   const desc = schema.description ?? "";
-  if (typeof desc === "string" && desc.includes("ID of")) out.desc = desc;
+  // "Deprecated - …" notes too (e.g. line-item SellPrice), so describe_operation can show them.
+  if (typeof desc === "string" && (desc.includes("ID of") || /^\s*deprecated/i.test(desc))) out.desc = desc;
 
   if (schema.type === "array" && schema.items) {
     out.items = compact(schema.items, depth + 1, seen);

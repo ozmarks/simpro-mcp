@@ -83,6 +83,17 @@ test("summarizeBulk counts successes and surfaces failed items with their errors
   assert.equal(out.results.length, 2);
 });
 
+test("summarizeBulk parses a failed item's body when Simpro sends it as a JSON string", () => {
+  const out = summarizeBulk([
+    { status: 422, headers: { "Batch-ID": 0 }, body: JSON.stringify({ errors: [{ path: "/NotARealField", message: "Invalid column." }] }) },
+    { status: 500, headers: { "Batch-ID": 1 }, body: "not json" },
+  ]) as { failures: Array<Record<string, unknown>> };
+  assert.match(String(out.failures[0].errors), /NotARealField/);
+  assert.match(String(out.failures[0].errors), /Invalid column/);
+  assert.notEqual(typeof out.failures[0].errors, "object");
+  assert.equal(out.failures[1].errors, "not json");
+});
+
 test("summarizeBulk omits failures when every item succeeded", () => {
   const out = summarizeBulk([{ status: 201, headers: { "Batch-ID": 0, "Resource-ID": 1 }, body: null }]) as Record<string, unknown>;
   assert.deepEqual(out.bulk, { total: 1, succeeded: 1, failed: 0 });
