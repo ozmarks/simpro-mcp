@@ -260,6 +260,7 @@ file named by `SIMPRO_ENV_FILE`. Variables already set in the environment take p
 | `SIMPRO_MAX_UPLOAD_BYTES` | `52428800` | Largest attachment the upload tools accept (50 MB). |
 | `SIMPRO_UPLOAD_MEMORY_BYTES` | `209715200` | Memory all in-progress uploads may use together (200 MB). |
 | `SIMPRO_VERSION_CHECK` | on | Set to `off` to stop the server checking GitHub for newer releases. |
+| `SIMPRO_STATE_DIR` | see note | Where the stdio token cache, broker seal key and registered clients are kept. The Docker image sets `/data`. Unset outside a container, it's the package root; a `/data` on the host is ignored. |
 
 ### stdio
 

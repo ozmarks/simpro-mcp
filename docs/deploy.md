@@ -25,9 +25,10 @@ The broker writes two files to its state directory:
 | `.token-seal-key` | The generated seal key, if `TOKEN_SEAL_KEY` isn't set | Every issued token stops working and everyone has to sign in again. |
 | `.dcr-clients.json` | Clients registered through `POST /register` | Those clients have to register again. Claude uses CIMD and isn't affected. |
 
-The state directory is `/data` if it exists, otherwise the package root (which, under npx,
-is inside npx's cache). There's no setting for the path. In a container, mount a volume on
-`/data`, as the bundled `docker-compose.yml` does.
+The state directory is `SIMPRO_STATE_DIR` when set. The image sets it to `/data`, so in a
+container mount a volume on `/data`, as the bundled `docker-compose.yml` does. Unset, it's
+`/data` when running inside a container that has one, otherwise the package root (which,
+under npx, is inside npx's cache). A `/data` on the host itself is ignored.
 
 If you set `TOKEN_SEAL_KEY` yourself, the key file isn't used, but you still need the volume
 for registered clients.

@@ -31,6 +31,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
 
 ENV SIMPRO_TRANSPORT=broker
+ENV SIMPRO_STATE_DIR=/data
 ENV PORT=3000
 EXPOSE 3000
 
