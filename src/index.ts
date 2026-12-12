@@ -10,7 +10,7 @@ import { loadConfig, type Config, type BrokerConfig } from "./config.js";
 import { SimproClient } from "./simproClient.js";
 import { registerTools, formatUpdateNotice, SERVER_INSTRUCTIONS } from "./tools.js";
 import { VersionChecker } from "./versionCheck.js";
-import { brokerRouter, unsealForRequest } from "./auth/broker.js";
+import { brokerRouter, verifyBrokerAccessToken } from "./auth/broker.js";
 import { ClientCredentialsProvider } from "./auth/simproToken.js";
 import { AuthCodeProvider } from "./auth/authCodeProvider.js";
 import type { TokenProvider } from "./simproClient.js";
@@ -274,15 +274,7 @@ async function runBrokerHttp(cfg: Config, broker: BrokerConfig): Promise<void> {
 
   const verifier = {
     async verifyAccessToken(token: string): Promise<AuthInfo> {
-      const { simproAccessToken, expiresAt } = unsealForRequest(broker, token);
-      return {
-        token,
-        clientId: broker.publicUrl,
-        scopes: [],
-        expiresAt,
-        resource: new URL(broker.resourceUrl),
-        extra: { simproAccessToken },
-      };
+      return verifyBrokerAccessToken(broker, token);
     },
   };
 
