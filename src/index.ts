@@ -1,11 +1,17 @@
 #!/usr/bin/env node
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import express, { type Request, type Response } from "express";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
-import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
+import {
+  McpServer,
+  createMcpHandler,
+  validateHostHeader,
+  validateOriginHeader,
+  type AuthInfo,
+  type McpRequestContext,
+} from "@modelcontextprotocol/server";
+import { serveStdio } from "@modelcontextprotocol/server/stdio";
+import { toNodeHandler } from "@modelcontextprotocol/node";
+import { requireBearerAuth } from "@modelcontextprotocol/express";
 import { loadConfig, type Config, type BrokerConfig } from "./config.js";
 import { SimproClient } from "./simproClient.js";
 import { registerTools, formatUpdateNotice, SERVER_INSTRUCTIONS } from "./tools.js";
@@ -51,18 +57,42 @@ function envList(name: string): string[] {
     .filter(Boolean);
 }
 
-// DNS-rebinding protection engages only when an allow-list is configured.
-function transportOptions(extraHosts: string[] = [], extraOrigins: string[] = []) {
-  const allowedHosts = [...new Set([...extraHosts, ...envList("MCP_ALLOWED_HOSTS")])];
-  const allowedOrigins = [...new Set([...extraOrigins, ...envList("MCP_ALLOWED_ORIGINS")])];
-  const enableDnsRebindingProtection = allowedHosts.length > 0 || allowedOrigins.length > 0;
-  return {
-    sessionIdGenerator: undefined as undefined,
-    enableJsonResponse: true,
-    ...(enableDnsRebindingProtection
-      ? { enableDnsRebindingProtection, allowedHosts, allowedOrigins }
-      : {}),
+// Allow-list entries may be written as hostnames, host:port, or full origins; the SDK validators
+// compare hostnames only (port-agnostic), so reduce each entry to its hostname.
+function toHostname(entry: string): string {
+  try {
+    return new URL(entry.includes("://") ? entry : `http://${entry}`).hostname;
+  } catch {
+    return entry;
+  }
+}
+
+type Rejection = { status: number; message: string };
+
+// DNS-rebinding protection: engages only when an allow-list is configured. Checks Host against the
+// host list and (when present) Origin against the origin list; a missing Origin passes, since only
+// browsers send one.
+function rebindingGuard(extraHosts: string[] = []): (req: IncomingMessage) => Rejection | undefined {
+  const hosts = [...new Set([...extraHosts, ...envList("MCP_ALLOWED_HOSTS")].map(toHostname))];
+  const origins = [...new Set(envList("MCP_ALLOWED_ORIGINS").map(toHostname))];
+  if (hosts.length === 0 && origins.length === 0) return () => undefined;
+  return (req) => {
+    if (hosts.length > 0) {
+      const r = validateHostHeader(req.headers.host, hosts);
+      if (!r.ok) return { status: 403, message: r.message };
+    }
+    if (origins.length > 0) {
+      const origin = Array.isArray(req.headers.origin) ? req.headers.origin[0] : req.headers.origin;
+      const r = validateOriginHeader(origin, origins);
+      if (!r.ok) return { status: 403, message: r.message };
+    }
+    return undefined;
   };
+}
+
+function jsonRpcError(res: ServerResponse, status: number, code: number, message: string): void {
+  res.writeHead(status, { "Content-Type": "application/json" })
+    .end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
 }
 
 function buildServer(client: SimproClient, cfg: Config, versionChecker?: VersionChecker): McpServer {
@@ -92,34 +122,27 @@ function startVersionCheck(cfg: Config, surface: "result" | "log"): VersionCheck
   return checker;
 }
 
-function bearerFrom(req: IncomingMessage): string | undefined {
-  const auth = req.headers["authorization"];
-  if (!auth) return undefined;
-  const m = /^Bearer\s+(.+)$/i.exec(Array.isArray(auth) ? auth[0] : auth);
+function bearerFrom(header: string | null | undefined): string | undefined {
+  if (!header) return undefined;
+  const m = /^Bearer\s+(.+)$/i.exec(header);
   return m ? m[1].trim() : undefined;
 }
-
-class BodyTooLargeError extends Error {}
 
 // Fits an upload_attachment_chunk call: 600 KB decoded is ~800 KB of base64 plus the envelope.
 const MAX_REQUEST_BYTES = 1536 * 1024;
 
-async function readBody(req: IncomingMessage, maxBytes = MAX_REQUEST_BYTES): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const c of req) {
-    total += (c as Buffer).length;
-    if (total > maxBytes) throw new BodyTooLargeError();
-    chunks.push(c as Buffer);
-  }
-  if (chunks.length === 0) return undefined;
-  const text = Buffer.concat(chunks).toString("utf8");
-  if (!text) return undefined;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return undefined;
-  }
+// One handler per process; its factory builds a fresh server + client per request, so each request
+// carries only its own bearer (auth isolation). Serves 2026-07-28 traffic and, via the stateless
+// legacy fallback, 2025-era clients. Modern responses are plain JSON unless a tool emits a
+// notification before its result (the default "auto" mode); legacy responses come back as SSE.
+function mcpHandler(cfg: Config, bearerOf: (ctx: McpRequestContext) => string | undefined) {
+  return createMcpHandler(
+    (ctx) => buildServer(new SimproClient(cfg, bearerOf(ctx), false), cfg),
+    {
+      maxRequestBodySize: MAX_REQUEST_BYTES,
+      onerror: (err) => console.error("MCP handler error:", err),
+    },
+  );
 }
 
 async function runStdio(cfg: Config): Promise<void> {
@@ -130,11 +153,11 @@ async function runStdio(cfg: Config): Promise<void> {
     await provider.ensureInteractiveAuth();
   }
 
+  // Built once: the factory below can run more than once per connection (e.g. a discarded
+  // server/discover probe), and the client holds the long-lived token cache.
   const client = new SimproClient(cfg, undefined, true, provider);
   const versionChecker = startVersionCheck(cfg, "result");
-  const server = buildServer(client, cfg, versionChecker);
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  serveStdio(() => buildServer(client, cfg, versionChecker));
   const authLabel =
     provider instanceof AuthCodeProvider
       ? "oauth authorization_code"
@@ -170,6 +193,12 @@ async function runHttp(cfg: Config): Promise<void> {
   log(`simpro-mcp-server starting (proxy) — binding ${host}:${port}, mcp path ${path}`);
   startVersionCheck(cfg, "log");
 
+  const guard = rebindingGuard();
+  const serve = toNodeHandler(
+    mcpHandler(cfg, (ctx) => bearerFrom(ctx.requestInfo?.headers.get("authorization"))),
+    { maxRequestBodySize: MAX_REQUEST_BYTES, onerror: (err) => console.error("HTTP request error:", err) },
+  );
+
   const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     const startedAt = Date.now();
     res.on("finish", () => accessLog(req, res, startedAt));
@@ -188,52 +217,22 @@ async function runHttp(cfg: Config): Promise<void> {
       }
 
       if (req.method !== "POST") {
-        res.writeHead(405, { "Content-Type": "application/json", Allow: "POST" })
-          .end(JSON.stringify({
-            jsonrpc: "2.0",
-            error: { code: -32000, message: "This stateless server only accepts POST." },
-            id: null,
-          }));
+        res.setHeader("Allow", "POST");
+        jsonRpcError(res, 405, -32000, "This stateless server only accepts POST.");
         return;
       }
 
-      const bearer = bearerFrom(req);
-      const client = new SimproClient(cfg, bearer, false);
-      const server = buildServer(client, cfg);
-      const transport = new StreamableHTTPServerTransport(transportOptions());
-
-      res.on("close", () => {
-        transport.close();
-        server.close();
-      });
-
-      let body: unknown;
-      try {
-        body = await readBody(req);
-      } catch (e) {
-        if (e instanceof BodyTooLargeError) {
-          res.writeHead(413, { "Content-Type": "application/json" })
-            .end(JSON.stringify({
-              jsonrpc: "2.0",
-              error: { code: -32000, message: `Request body exceeds ${MAX_REQUEST_BYTES} bytes.` },
-              id: null,
-            }));
-          return;
-        }
-        throw e;
+      const rejected = guard(req);
+      if (rejected) {
+        jsonRpcError(res, rejected.status, -32000, rejected.message);
+        return;
       }
 
-      await server.connect(transport);
-      await transport.handleRequest(req, res, body);
+      await serve(req, res);
     } catch (err) {
       console.error("HTTP request error:", err);
       if (!res.headersSent) {
-        res.writeHead(500, { "Content-Type": "application/json" })
-          .end(JSON.stringify({
-            jsonrpc: "2.0",
-            error: { code: -32603, message: "Internal server error" },
-            id: null,
-          }));
+        jsonRpcError(res, 500, -32603, "Internal server error");
       }
     }
   });
@@ -255,8 +254,11 @@ async function runBrokerHttp(cfg: Config, broker: BrokerConfig): Promise<void> {
   const host = process.env.HOST ?? "0.0.0.0";
   const path = process.env.MCP_PATH ?? "/mcp";
   const resourceMetadataUrl = `${broker.publicUrl}/.well-known/oauth-protected-resource`;
-  const publicHost = new URL(broker.publicUrl).host;
-  const brokerHosts = [...new Set([publicHost, publicHost.split(":")[0], `${publicHost.split(":")[0]}:${port}`])];
+  const guard = rebindingGuard([new URL(broker.publicUrl).hostname]);
+  const serve = toNodeHandler(
+    mcpHandler(cfg, (ctx) => ctx.authInfo?.extra?.simproAccessToken as string | undefined),
+    { maxRequestBodySize: MAX_REQUEST_BYTES, onerror: (err) => console.error("HTTP request error:", err) },
+  );
 
   log(`simpro-mcp-server starting (broker) — binding ${host}:${port}, mcp path ${path}, public url ${broker.publicUrl}, resource ${broker.resourceUrl}`);
   startVersionCheck(cfg, "log");
@@ -278,14 +280,16 @@ async function runBrokerHttp(cfg: Config, broker: BrokerConfig): Promise<void> {
     },
   };
 
-  app.post(path, requireBearerAuth({ verifier, resourceMetadataUrl }), async (req: Request, res: Response) => {
-    const simproToken = (req.auth?.extra?.simproAccessToken as string) ?? undefined;
-    const client = new SimproClient(cfg, simproToken, false);
-    const server = buildServer(client, cfg);
-    const transport = new StreamableHTTPServerTransport(transportOptions(brokerHosts));
-    res.on("close", () => { transport.close(); server.close(); });
-    await server.connect(transport);
-    await transport.handleRequest(req, res, req.body);
+  const rebinding = (req: Request, res: Response, next: () => void): void => {
+    const rejected = guard(req);
+    if (rejected) jsonRpcError(res, rejected.status, -32000, rejected.message);
+    else next();
+  };
+
+  // requireBearerAuth puts the verified AuthInfo on req.auth; toNodeHandler forwards it to the
+  // factory as ctx.authInfo. express.json() has already consumed the body, so pass it through.
+  app.post(path, rebinding, requireBearerAuth({ verifier, resourceMetadataUrl }), async (req: Request, res: Response) => {
+    await serve(req, res, req.body);
   });
 
   const httpServer = app.listen(port, host, () => {

@@ -5,7 +5,7 @@ import { strictInput, aliasArg } from "../src/tools.js";
 
 const shape = {
   path: z.string(),
-  query: z.record(z.unknown()).optional(),
+  query: z.record(z.string(), z.unknown()).optional(),
   customer: aliasArg(z.number(), "customerID"),
   customerID: z.number().optional(),
 };
@@ -38,7 +38,7 @@ test("strictInput leaves free-form nested objects open", () => {
 test("strictInput keeps ordinary validation messages", () => {
   const r = strictInput(shape).safeParse({ path: 5 });
   assert.equal(r.success, false);
-  assert.match(r.success ? "" : r.error.issues[0].message, /Expected string/);
+  assert.match(r.success ? "" : r.error.issues[0].message, /expected string/i);
 });
 
 test("strictInput on an empty shape says the tool takes no arguments", () => {

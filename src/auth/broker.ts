@@ -16,8 +16,7 @@ import { RateLimiter } from "./rateLimit.js";
 import { RefreshFamilyStore, decideRefreshToken } from "./refreshFamilies.js";
 import { randomBytes } from "node:crypto";
 import { SimproError } from "../simproClient.js";
-import { InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
-import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
+import { OAuthError, OAuthErrorCode, type AuthInfo } from "@modelcontextprotocol/server";
 
 function log(line: string): void {
   console.error(`  broker ${line}`);
@@ -90,8 +89,10 @@ function verifyClientSecret(cfg: BrokerConfig, dcr: DcrStore, clientId: string, 
 }
 
 // Verifies a broker-issued access token for the /mcp bearer middleware. Every failure must be an
-// InvalidTokenError: the middleware answers 401 + WWW-Authenticate only for that class and turns any
-// other throw into a 500, which a client reads as a server fault and never refreshes on.
+// OAuthError with code InvalidToken: the middleware answers 401 + WWW-Authenticate only for that and
+// turns any other throw into a 500, which a client reads as a server fault and never refreshes on.
+const invalidToken = (message: string) => new OAuthError(OAuthErrorCode.InvalidToken, message);
+
 export function verifyBrokerAccessToken(
   cfg: Pick<BrokerConfig, "sealKey" | "resourceUrl" | "publicUrl">,
   token: string,
@@ -100,10 +101,10 @@ export function verifyBrokerAccessToken(
   try {
     claims = unsealAccess(cfg.sealKey, token);
   } catch {
-    throw new InvalidTokenError("Invalid access token");
+    throw invalidToken("Invalid access token");
   }
-  if (claims.aud !== cfg.resourceUrl) throw new InvalidTokenError("Token was not issued for this resource");
-  if (!(claims.exp >= Math.floor(Date.now() / 1000))) throw new InvalidTokenError("Token has expired");
+  if (claims.aud !== cfg.resourceUrl) throw invalidToken("Token was not issued for this resource");
+  if (!(claims.exp >= Math.floor(Date.now() / 1000))) throw invalidToken("Token has expired");
   return {
     token,
     clientId: cfg.publicUrl,

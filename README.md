@@ -278,7 +278,7 @@ file named by `SIMPRO_ENV_FILE`. Variables already set in the environment take p
 | `PORT` | `3000` | |
 | `HOST` | `0.0.0.0` | Set to `127.0.0.1` to accept same-host connections only. |
 | `MCP_PATH` | `/mcp` | The health check is always at `/healthz`. |
-| `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS` | | Comma-separated allow-lists for the `Host` and `Origin` headers on the MCP path. Requests that don't match get 403. Off unless one is set. Broker mode adds `PUBLIC_URL`'s host automatically. |
+| `MCP_ALLOWED_HOSTS`, `MCP_ALLOWED_ORIGINS` | | Comma-separated allow-lists for the `Host` and `Origin` headers on the MCP path. Requests that don't match get 403. Off unless one is set. Entries match by hostname, ignoring port (`host:port` and `https://host` are accepted and reduced to the hostname); a request with no `Origin` header passes the origin check. Broker mode adds `PUBLIC_URL`'s host automatically. |
 
 The server won't start in either HTTP mode if `SIMPRO_API_KEY` is set.
 

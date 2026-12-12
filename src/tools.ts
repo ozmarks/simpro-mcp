@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import type { Config } from "./config.js";
 import { SimproClient, SimproError, topLevelRoute } from "./simproClient.js";
 import { cleanRichText, applyLean } from "./format.js";
@@ -91,20 +91,15 @@ export function aliasArg<T extends z.ZodTypeAny>(schema: T, name: string): z.Zod
 // misnamed argument (e.g. `params` for `query`) then vanishes and the call runs unfiltered, returning
 // plausible but wrong data. Strict objects reject it instead, naming the arguments the tool accepts,
 // and advertise additionalProperties: false in tools/list. Aliases are in the shape, so they still pass.
-export function strictInput<S extends z.ZodRawShape>(shape: S): z.ZodObject<S, "strict"> {
+export function strictInput<S extends z.ZodRawShape>(shape: S): z.ZodObject<S, z.core.$strict> {
   const accepted = Object.keys(shape);
-  return z
-    .object(shape, {
-      errorMap: (issue, ctx) =>
-        issue.code === "unrecognized_keys"
-          ? {
-              message:
-                `Unknown argument${issue.keys.length > 1 ? "s" : ""}: ${issue.keys.join(", ")}. ` +
-                (accepted.length ? `This tool accepts: ${accepted.join(", ")}.` : "This tool takes no arguments."),
-            }
-          : { message: ctx.defaultError },
-    })
-    .strict();
+  return z.strictObject(shape, {
+    error: (issue) =>
+      issue.code === "unrecognized_keys"
+        ? `Unknown argument${issue.keys.length > 1 ? "s" : ""}: ${issue.keys.join(", ")}. ` +
+          (accepted.length ? `This tool accepts: ${accepted.join(", ")}.` : "This tool takes no arguments.")
+        : undefined,
+  });
 }
 
 function okWithBudget(data: unknown, maxBytes = Number.POSITIVE_INFINITY, doLean = false) {
@@ -376,7 +371,7 @@ export function registerTools(
         entity: entityArg,
         keywords: z.string().optional().describe("Free-text to match on the work Name (e.g. 'Croydon'). Applied internally as a wildcard Name filter; this is plain text, not a Simpro search scheme."),
         filters: z
-          .record(z.union([z.string(), z.number(), z.boolean()]))
+          .record(z.string(), z.union([z.string(), z.number(), z.boolean()]))
           .optional()
           .describe("Server-side column filters { Column: value }, e.g. { Stage: 'InProgress' }. Quote stages: InProgress | Complete | Approved. Job stages: Pending | Progress | Complete | Invoiced | Archived."),
         matchScheme: matchSchemeArg,
@@ -445,7 +440,7 @@ export function registerTools(
           .optional()
           .describe("Site ID (required by Simpro). A customer's sites: GET sites/ filtered by { 'Customers.ID': <customerID> }."),
         type: workTypeArg,
-        fields: z.record(z.unknown()).optional().describe("Additional body fields, merged in."),
+        fields: z.record(z.string(), z.unknown()).optional().describe("Additional body fields, merged in."),
         customer: aliasArg(z.number().int().positive(), "customerID"),
         site: aliasArg(z.number().int().positive(), "siteID"),
       },
@@ -530,7 +525,7 @@ export function registerTools(
 
   // Fresh schemas per branch: shared ones serialize as a $ref that some MCP clients don't resolve.
   const lineItemType = () => z.enum(ITEM_TYPE_KEYS).describe(itemLocator.itemType.description ?? "");
-  const lineItemFields = () => z.record(z.unknown());
+  const lineItemFields = () => z.record(z.string(), z.unknown());
   const lineItemOp = z.discriminatedUnion("op", [
     z.object({
       op: z.literal("add"),
@@ -793,7 +788,7 @@ export function registerTools(
       inputSchema: {
         keywords: z.string().optional().describe("Free-text to match on customer name. Mapped to a wildcard name filter internally (CompanyName, or GivenName/FamilyName for individuals)."),
         type: z.enum(["company", "individual", "all"]).optional().describe("Restrict to one customer kind (default all)."),
-        filters: z.record(z.union([z.string(), z.number(), z.boolean()])).optional().describe("Column filters { Column: value }."),
+        filters: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional().describe("Column filters { Column: value }."),
         matchScheme: matchSchemeArg,
         columns: z.array(z.string()).optional(),
         page: z.number().int().positive().optional(),
@@ -1370,7 +1365,7 @@ export function registerTools(
           .trim()
           .min(1, "path is empty. Use find_operation to get the endpoint path.")
           .describe("Endpoint path. Catalog form with {companyID} (auto-filled) or a concrete /api/v1.0/... path."),
-        query: z.record(z.unknown()).optional().describe("Query params (columns, pageSize, page, orderby, and exact/operator column filters like { Stage: 'in(Progress,Complete)' }). `search` here is the match scheme 'all'/'any' only, not free text."),
+        query: z.record(z.string(), z.unknown()).optional().describe("Query params (columns, pageSize, page, orderby, and exact/operator column filters like { Stage: 'in(Progress,Complete)' }). `search` here is the match scheme 'all'/'any' only, not free text."),
         keywords: z.string().optional().describe("Free text to match. Requires keywordColumns. Wrapped as %keywords% on each named column; multiple columns default to OR (search=any)."),
         keywordColumns: z.array(z.string()).optional().describe("Column(s) the keywords match against — e.g. ['Name'] or ['GivenName','FamilyName']. You pick these; the passthrough can't know a resource's 'name' column."),
       },
@@ -1410,7 +1405,7 @@ export function registerTools(
           .min(1)
           .describe("Full dot-paths to return, from the record root. Nested + array-crossing allowed, e.g. ['ID','Name','Sections.CostCenters.Name','Sections.CostCenters.Total.ExTax']. The deepest array crossed defines the row granularity."),
         filters: z
-          .record(z.unknown())
+          .record(z.string(), z.unknown())
           .optional()
           .describe("Server-side column filters { Column: value }; supports operators (gt(), between(), in()) and nested columns (Customer.ID). Property names are case-sensitive (ID, not id)."),
         keywords: z.string().optional().describe("Free text to match. Requires keywordColumns. Wrapped as %keywords% on each named column."),
@@ -1465,7 +1460,7 @@ export function registerTools(
           .optional()
           .describe("Include a sample value per leaf field. Default false (examples roughly double the response). Turn on when you need to see real data shapes."),
         filters: z
-          .record(z.unknown())
+          .record(z.string(), z.unknown())
           .optional()
           .describe("Optional column filters to pick WHICH record is sampled (e.g. { Stage: 'Progress' } to sample a record likely to have populated nested data). Property names are case-sensitive."),
       },
@@ -1496,7 +1491,7 @@ export function registerTools(
   );
 
   const writeBody = z
-    .union([z.record(z.unknown()), z.array(z.record(z.unknown()))])
+    .union([z.record(z.string(), z.unknown()), z.array(z.record(z.string(), z.unknown()))])
     .optional()
     .describe(
       "JSON body. An object for a single record, or an ARRAY for Simpro's bulk routes " +
@@ -1520,7 +1515,7 @@ export function registerTools(
       inputSchema: {
         method: z.enum(["POST", "PATCH"]).optional().describe("POST (create) or PATCH (partial update). Defaults to POST."),
         path: writePath,
-        query: z.record(z.unknown()).optional().describe("Query-string params."),
+        query: z.record(z.string(), z.unknown()).optional().describe("Query-string params."),
         body: writeBody,
       },
       annotations: { title: "Simpro API POST / PATCH", readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -1542,7 +1537,7 @@ export function registerTools(
         "Replace a record via the Simpro REST API (PUT; paths from find_operation). {companyID} is auto-filled; other {placeholders} take real IDs. Mutates real data in the connected Simpro account. Use simpro_api_post for create / partial update, simpro_api_delete to remove, simpro_api_get to read.",
       inputSchema: {
         path: writePath,
-        query: z.record(z.unknown()).optional().describe("Query-string params."),
+        query: z.record(z.string(), z.unknown()).optional().describe("Query-string params."),
         body: writeBody,
       },
       annotations: { title: "Simpro API PUT", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
@@ -1564,7 +1559,7 @@ export function registerTools(
         "Delete a record via the Simpro REST API (DELETE; paths from find_operation). {companyID} is auto-filled; other {placeholders} take real IDs. Permanently removes real data from the connected Simpro account. Use simpro_api_get to read, simpro_api_post / simpro_api_put to write.",
       inputSchema: {
         path: writePath,
-        query: z.record(z.unknown()).optional().describe("Query-string params."),
+        query: z.record(z.string(), z.unknown()).optional().describe("Query-string params."),
       },
       annotations: { title: "Simpro API DELETE", readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },

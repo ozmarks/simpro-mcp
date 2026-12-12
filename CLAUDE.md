@@ -33,7 +33,9 @@ There is a **test suite** (`npm test`: compiles via `tsconfig.test.json` to
 (default), `proxy`, or `broker`. All three end at `buildServer()` →
 `registerTools(server, client, cfg)`; the tool layer is identical and auth is the
 only thing that flows through differently (the `requestBearer` wiring in
-`simproClient.ts`). The non-obvious parts:
+`simproClient.ts`). Built on the **v2 TypeScript SDK** (`@modelcontextprotocol/server`,
+`/node`, `/express`; zod 4): every transport serves both MCP 2026-07-28 and 2025-era
+clients from one server factory. The non-obvious parts:
 
 - **stdio** keeps one long-lived client. `SIMPRO_AUTH_MODE`, when unset, is
   *inferred*: `client_credentials` if both id+secret are present, else `api_key`.
@@ -43,8 +45,11 @@ only thing that flows through differently (the `requestBearer` wiring in
   hardcoded) that **must be registered on the Simpro app**.
   Unlike the broker, the stdio flow **does** send `redirect_uri` on both
   `/authorize` and the token exchange. Auth happens **eagerly at startup** when no
-  refresh token is cached.
-- **HTTP passthrough** (`runHttp`): the per-request rebuild of server + client is
+  refresh token is cached. `serveStdio` may call the server factory more than once
+  per connection (e.g. a throwaway `server/discover` probe), so the client and
+  version checker are built once, outside it.
+- **HTTP passthrough** (`runHttp`): one `createMcpHandler` per process whose factory
+  builds a fresh server + client per request (`mcpHandler()`). That rebuild is
   for **auth isolation** (each request carries its own bearer), **not** scaling —
   the server is single-instance by design. Consequently the rate limiter is a
   process-wide singleton (see below), not a client field. No bearer is **not**
@@ -52,6 +57,10 @@ only thing that flows through differently (the `requestBearer` wiring in
   call fails (`ensureToken()` → "Unauthorized: …no Authorization: Bearer token").
   The api key is never a fallback here. Broker mode, by contrast, 401s any `/mcp`
   request without a valid broker token.
+- **Broker token failures must be `OAuthError(OAuthErrorCode.InvalidToken)`**
+  (`verifyBrokerAccessToken`). The bearer middleware answers 401 + `WWW-Authenticate`
+  only for that; any other throw becomes a 500, which clients treat as a server
+  fault and never refresh on.
 - **broker** (`runBrokerHttp`, `src/auth/`): OAuth 2.0 broker in front of Simpro
   for the Claude connector. The key design choices:
   - **Stateless sealed-envelope tokens** (`seal.ts`, AES-256-GCM, `TOKEN_SEAL_KEY`):
