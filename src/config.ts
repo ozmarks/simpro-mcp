@@ -1,3 +1,4 @@
+import type { R2Config } from "./r2.js";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -43,6 +44,12 @@ export interface Config {
   maxResultBytes: number;
   maxUploadBytes: number;
   uploadMemoryBytes: number;
+  // Base for one-time form download URLs. Unset on stdio, which has no listener.
+  downloadBaseUrl?: string;
+  downloadTtlMs: number;
+  downloadMemoryBytes: number;
+  // SIMPRO_DOWNLOAD_STORE=r2: forms go to a private R2 bucket and come back as presigned URLs.
+  r2?: R2Config;
   version: string;
   versionCheckUrl: string;
   versionCheckEnabled: boolean;
@@ -215,6 +222,28 @@ function loadBrokerConfig(baseUrl: string): BrokerConfig | undefined {
   };
 }
 
+export function loadR2Config(): R2Config | undefined {
+  const store = (process.env.SIMPRO_DOWNLOAD_STORE ?? "local").trim().toLowerCase();
+  if (store === "local" || store === "") return undefined;
+  if (store !== "r2") throw new Error(`SIMPRO_DOWNLOAD_STORE must be "local" or "r2", not "${store}".`);
+  const accountId = process.env.SIMPRO_R2_ACCOUNT_ID?.trim();
+  const endpoint = (process.env.SIMPRO_R2_ENDPOINT?.trim() || (accountId ? `https://${accountId}.r2.cloudflarestorage.com` : ""))
+    .replace(/\/+$/, "");
+  const missing = [
+    !endpoint && "SIMPRO_R2_ACCOUNT_ID (or SIMPRO_R2_ENDPOINT)",
+    !process.env.SIMPRO_R2_BUCKET && "SIMPRO_R2_BUCKET",
+    !process.env.SIMPRO_R2_ACCESS_KEY_ID && "SIMPRO_R2_ACCESS_KEY_ID",
+    !process.env.SIMPRO_R2_SECRET_ACCESS_KEY && "SIMPRO_R2_SECRET_ACCESS_KEY",
+  ].filter(Boolean);
+  if (missing.length) throw new Error(`SIMPRO_DOWNLOAD_STORE=r2 needs ${missing.join(", ")}.`);
+  return {
+    endpoint,
+    bucket: process.env.SIMPRO_R2_BUCKET!.trim(),
+    accessKeyId: process.env.SIMPRO_R2_ACCESS_KEY_ID!.trim(),
+    secretAccessKey: process.env.SIMPRO_R2_SECRET_ACCESS_KEY!.trim(),
+  };
+}
+
 export function loadConfig(): Config {
   const baseUrl = required("SIMPRO_BASE_URL").replace(/\/+$/, "");
   return {
@@ -232,6 +261,11 @@ export function loadConfig(): Config {
     maxResultBytes: intEnv("SIMPRO_MAX_RESULT_BYTES", 100_000),
     maxUploadBytes: intEnv("SIMPRO_MAX_UPLOAD_BYTES", 50 * 1024 * 1024),
     uploadMemoryBytes: intEnv("SIMPRO_UPLOAD_MEMORY_BYTES", 200 * 1024 * 1024),
+    // SIMPRO_DOWNLOAD_BASE_URL for proxy (PUBLIC_URL there would switch on broker config); broker uses PUBLIC_URL.
+    downloadBaseUrl: (process.env.SIMPRO_DOWNLOAD_BASE_URL || process.env.PUBLIC_URL)?.replace(/\/+$/, "") || undefined,
+    downloadTtlMs: intEnv("SIMPRO_DOWNLOAD_TTL_SECONDS", 300) * 1000,
+    downloadMemoryBytes: intEnv("SIMPRO_DOWNLOAD_MEMORY_BYTES", 100 * 1024 * 1024),
+    r2: loadR2Config(),
     version: readPackageVersion(),
     versionCheckUrl: process.env.SIMPRO_VERSION_CHECK_URL || DEFAULT_VERSION_CHECK_URL,
     versionCheckEnabled: (process.env.SIMPRO_VERSION_CHECK ?? "").trim().toLowerCase() !== "off",

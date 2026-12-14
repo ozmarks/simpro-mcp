@@ -16,6 +16,8 @@ import {
 import { selectRecords, columnsForFields, describeRecord } from "./select.js";
 import type { VersionChecker, UpdateInfo } from "./versionCheck.js";
 import { sharedUploadStore, validateStart, UploadError, CHUNK_MAX_BYTES, ALLOWED_EXTENSIONS } from "./uploads.js";
+import { sharedDownloadStore, partBytesFor, partCount, partOf, DOWNLOAD_PATH_PREFIX } from "./downloads.js";
+import { sharedR2Store, R2Store } from "./r2.js";
 import {
   chunk,
   mapLimit,
@@ -299,6 +301,24 @@ export const SERVER_INSTRUCTIONS = [
   "A write that returns no body comes back as { success: true } with the resourceId Simpro reported.",
 ].join("\n");
 
+// Filename from Simpro's Content-Disposition, reduced to characters that are safe in a shell
+// command and on every filesystem; falls back to a name built from the record.
+export function formFilename(disposition: string | null, entity: string, id: number, templateId: number): string {
+  const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition ?? "");
+  let name = m ? decodeURIComponentSafe(m[1]) : "";
+  name = name.replace(/[^A-Za-z0-9._ -]/g, "_").replace(/^[.\s]+/, "").trim();
+  if (!name.toLowerCase().endsWith(".pdf")) name = name ? `${name}.pdf` : "";
+  return name || `${entity}_${id}_form_${templateId}.pdf`;
+}
+
+function decodeURIComponentSafe(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
 export function registerTools(
   server: McpServer,
   client: SimproClient,
@@ -315,6 +335,8 @@ export function registerTools(
 
   const defaultPageSize = cfg.defaultPageSize;
   const uploads = sharedUploadStore({ maxUploadBytes: cfg.maxUploadBytes, memoryBytes: cfg.uploadMemoryBytes });
+  const downloads = sharedDownloadStore({ ttlMs: cfg.downloadTtlMs, memoryBytes: cfg.downloadMemoryBytes });
+  const downloadPartBytes = partBytesFor(cfg.maxResultBytes);
 
   // Surface a "new version available" notice as an extra content block on the FIRST tool result
   // of this server's lifetime, then latch off. stdio = one long-lived server, so this fires once
@@ -775,6 +797,118 @@ export function registerTools(
         return fail(e);
       }
     }),
+  );
+
+  register(
+    "get_form",
+    {
+      title: "Get Form (PDF)",
+      description:
+        "Download a job, quote or invoice as a PDF rendered from one of its Simpro form templates. " +
+        "Step 1: call with entity + id only to list the record's PDF form templates (ID, Name). " +
+        "Step 2: call with entity + id + templateId. Where the server is set up for it, this returns a short-lived `url` (and a ready `curl` command): fetch it and save the file. " +
+        "If you can't reach that URL, or delivery is 'base64' (always so on a local stdio server), the file comes back as base64 parts: part 0 in this reply, then call again with downloadId + part for each remaining part, decode each and join them in order, and check the sha256. " +
+        "Only PDF is available here; Word templates also render as PDF.",
+      inputSchema: {
+        entity: z.enum(["job", "quote", "invoice"]).optional().describe("Record type (required unless downloadId is given)."),
+        id: z.number().int().positive().optional().describe("Job, quote or invoice ID (required unless downloadId is given)."),
+        templateId: z.number().int().positive().optional().describe("Form template ID from step 1. Omit to list the templates."),
+        delivery: z.enum(["url", "base64"]).optional().describe("'url' (default where the server can host one) or 'base64'."),
+        downloadId: z.string().min(1).optional().describe("From an earlier get_form reply, to fetch a further base64 part."),
+        part: z.number().int().min(0).optional().describe("0-based base64 part to fetch with downloadId."),
+      },
+      annotations: { title: "Get Form (PDF)", readOnlyHint: true, openWorldHint: true },
+    },
+    async ({ entity, id, templateId, delivery, downloadId, part }: {
+      entity?: "job" | "quote" | "invoice";
+      id?: number;
+      templateId?: number;
+      delivery?: "url" | "base64";
+      downloadId?: string;
+      part?: number;
+    }) => {
+      const raw = (data: unknown) => withUpdateNotice({ content: [{ type: "text" as const, text: JSON.stringify(data) }] });
+      const basePart = (did: string, f: { filename: string; sha256: string; bytes: Buffer }, n: number) => {
+        const parts = partCount(f.bytes.length, downloadPartBytes);
+        if (n >= parts) throw new Error(`part ${n} doesn't exist; this file has ${parts} part(s), numbered 0 to ${parts - 1}.`);
+        return {
+          downloadId: did,
+          filename: f.filename,
+          bytes: f.bytes.length,
+          sha256: f.sha256,
+          part: n,
+          parts,
+          ...(n + 1 < parts ? { next: `Call get_form with downloadId and part ${n + 1}.` } : { next: "Last part. Decode each part's base64, join in order, and check the sha256." }),
+          base64: partOf(f.bytes, n, downloadPartBytes),
+        };
+      };
+      try {
+        if (downloadId) {
+          const f = downloads.get(downloadId);
+          if (!f) return fail(new Error("That download has expired or was already fetched by URL. Call get_form with templateId again."));
+          return raw(basePart(downloadId, f, part ?? 0));
+        }
+        if (!entity || !id) return fail(new Error("entity and id are required (or downloadId to continue a base64 download)."));
+        const seg = entity === "job" ? "jobs" : entity === "quote" ? "quotes" : "invoices";
+
+        if (templateId === undefined) {
+          const list = (await client.getAllPages(`${seg}/${id}/formTemplates/`)) as Array<{ ID: number; Name: string; Type: string }>;
+          const seen = new Set<number>();
+          const templates = list.filter((t) => t.Type === "pdf" && !seen.has(t.ID) && seen.add(t.ID)).map((t) => ({ ID: t.ID, Name: t.Name }));
+          return ok({ entity, id, templates, next: "Call get_form again with templateId." });
+        }
+
+        const { bytes, headers } = await client.getBinary(`${seg}/${id}/viewForm/${templateId}`);
+        if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
+          return fail(new Error(`Simpro didn't return a PDF for template ${templateId} (got ${headers.get("content-type") ?? "no content type"}, ${bytes.length} bytes). Check the templateId with step 1.`));
+        }
+        const filename = formFilename(headers.get("content-disposition"), entity, id, templateId);
+        const { id: did, file } = downloads.put(filename, "application/pdf", bytes);
+        const expiresInSeconds = Math.round(downloads.ttlMs / 1000);
+
+        const fallback = "If the URL can't be reached from where you are, call get_form with this downloadId and part 0, 1, … to get the file as base64 instead.";
+        if ((delivery ?? "url") === "url" && cfg.r2) {
+          // Presigned R2 link: the client downloads from Cloudflare, not from this server.
+          const r2 = sharedR2Store(cfg.r2);
+          const key = R2Store.newKey(filename);
+          await r2.put(key, bytes, "application/pdf", filename);
+          const url = await r2.presignGet(key, expiresInSeconds);
+          setTimeout(() => r2.delete(key).catch((e) => console.error(`R2 cleanup of a form failed: ${e}`)), downloads.ttlMs + 60_000).unref();
+          return raw({
+            filename,
+            bytes: bytes.length,
+            sha256: file.sha256,
+            url,
+            curl: `curl -fsS -o '${filename}' '${url}'`,
+            expiresInSeconds,
+            oneTime: false,
+            downloadId: did,
+            fallback,
+          });
+        }
+        if ((delivery ?? "url") === "url" && cfg.downloadBaseUrl) {
+          const url = `${cfg.downloadBaseUrl}${DOWNLOAD_PATH_PREFIX}${did}`;
+          return raw({
+            filename,
+            bytes: bytes.length,
+            sha256: file.sha256,
+            url,
+            curl: `curl -fsS -o '${filename}' '${url}'`,
+            expiresInSeconds,
+            oneTime: true,
+            downloadId: did,
+            fallback,
+          });
+        }
+        return raw({
+          ...(delivery === "url" ? { note: "This server has no download URL set up (no R2 store or public URL), so the file comes as base64." } : {}),
+          expiresInSeconds,
+          ...basePart(did, file, 0),
+        });
+      } catch (e) {
+        return fail(e);
+      }
+    },
   );
 
   register(

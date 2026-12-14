@@ -15,10 +15,11 @@ npm start          # node dist/index.js (must build first)
 npm run login      # node dist/login.js — run the stdio authorization_code browser flow, cache the refresh token, exit
 npm run copy-data  # re-run just the data copy step
 npm test           # tsc -p tsconfig.test.json → dist-test/, then node --test
+npm run test:live  # live read-only smoke (stdio + proxy) against Simpro; needs SIMPRO_TEST_API_KEY + a build
 ```
 
 There is a **test suite** (`npm test`: compiles via `tsconfig.test.json` to
-`dist-test/`, then runs `node --test` over `dist-test/test/**/*.test.js`). It covers the deterministic units. No network mocking, so the HTTP client, token provider, and broker routes are not unit-tested. Beyond the unit tests, "verifying" a change still means building and exercising tools against a live Simpro instance. 
+`dist-test/`, then runs `node --test` over `dist-test/test/**/*.test.js`). It covers the deterministic units. No network mocking, so the HTTP client, token provider, and broker routes are not unit-tested. Beyond the unit tests, "verifying" a change still means building and exercising tools against a live Simpro instance: `npm run build && npm run test:live` does that for agents. It reads the key from `SIMPRO_TEST_API_KEY` (never put it in `.env` as `SIMPRO_API_KEY`: HTTP modes refuse to start with that set), runs only read-only tools, and prints counts, never record contents. It doesn't cover broker mode, which needs a real OAuth login. 
 
 ### Running / debugging locally
 
@@ -109,6 +110,8 @@ Thin single-endpoint update/delete verbs intentionally live in the escape hatch.
 | `src/tools.ts` | All MCP tool registrations + helpers (~990 lines; the bulk of the logic). |
 | `src/billing.ts` | Pure logic for `find_unsent_invoices` / `find_uninvoiced_work`: cutoff resolution, schedule/claim/invoice joins. |
 | `src/lineItems.ts` | The 7 cost-center item types: URL segment, required anchor field, supported verbs. |
+| `src/downloads.ts` | `get_form` delivery: in-process `DownloadStore` singleton (TTL, memory cap), one-time `GET /downloads/{id}` route on both HTTP transports (the 256-bit id is the credential; the access log masks it), base64 parts. |
+| `src/r2.ts` | `SIMPRO_DOWNLOAD_STORE=r2`: puts forms in a private R2 bucket (SigV4 via `aws4fetch`) and returns presigned GET links; deletes each object after the TTL. The in-memory copy is still kept for the base64 fallback. |
 | `src/uploads.ts` | Chunked attachment upload: in-process `UploadStore` singleton (TTL sessions, memory cap), join + SHA-256 verify, background post with dedupe + retry. |
 | `src/catalog.ts` | Loads `simpro-api-index.json`, keyword-scores endpoints for `find_operation`. |
 | `src/format.ts` | Output shaping: HTML rich-text → compact text/markdown, recursive cleaning. |
@@ -190,6 +193,10 @@ These are non-obvious and were verified live; the code comments hold the full de
 - **Invoice sends are only visible in the log.** `logs/customerInvoices/` gets an `Emailed <recipients> Invoice no. N`
   line per send; `Message` takes a case-insensitive `%wildcard%` filter and combines with `CustomerInvoiceID=in(...)`.
   The `Sent to Client` status is no evidence of a send: Simpro sets it automatically when the invoice is viewed.
+- **Forms render as PDF from `viewForm`.** `GET {jobs|quotes|invoices}/{id}/viewForm/{templateID}` (no trailing slash) returns the
+  raw PDF (`application/pdf`, `Content-Disposition` filename), not JSON or base64; the index's `{FileName, MimeType}` is wrong.
+  List templates at `…/{id}/formTemplates/`. Word templates also come back as PDF (no query param or `Accept` changes it).
+  Each render differs by a few bytes, so `get_form` fetches once and serves URL and base64 parts from that copy.
 - **`oneOff` sell price**: write `SellPriceExDiscount` (number) or
   `EstimatedCost`+`Markup`; never POST `SellPrice: { ExTax }` (that's the read shape →
   422). See `ITEM_TYPES.oneOff.createHint`.

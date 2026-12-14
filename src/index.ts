@@ -20,6 +20,7 @@ import { brokerRouter, verifyBrokerAccessToken } from "./auth/broker.js";
 import { ClientCredentialsProvider } from "./auth/simproToken.js";
 import { AuthCodeProvider } from "./auth/authCodeProvider.js";
 import type { TokenProvider } from "./simproClient.js";
+import { sharedDownloadStore, serveDownload, DOWNLOAD_PATH_PREFIX } from "./downloads.js";
 
 function log(msg: string): void {
   console.error(`[${new Date().toISOString()}] ${msg}`);
@@ -28,6 +29,8 @@ function log(msg: string): void {
 const REDACTED_QUERY_PARAMS = new Set(["code", "token", "access_token", "refresh_token", "client_secret"]);
 
 function redactUrl(rawUrl: string): string {
+  // A download URL's path is its own credential.
+  if (rawUrl.startsWith(DOWNLOAD_PATH_PREFIX)) return `${DOWNLOAD_PATH_PREFIX}REDACTED`;
   try {
     const u = new URL(rawUrl, "http://localhost");
     let touched = false;
@@ -146,6 +149,8 @@ function mcpHandler(cfg: Config, bearerOf: (ctx: McpRequestContext) => string | 
 }
 
 async function runStdio(cfg: Config): Promise<void> {
+  // No listener on stdio, so nothing could serve a download URL: forms come back as base64.
+  cfg = { ...cfg, downloadBaseUrl: undefined };
   const provider = buildStdioProvider(cfg);
 
   if (provider instanceof AuthCodeProvider && !provider.hasCachedAuth()) {
@@ -185,6 +190,11 @@ function buildStdioProvider(cfg: Config): TokenProvider | undefined {
     : new ClientCredentialsProvider(cfg.tokenUrl, cfg.clientId, cfg.clientSecret);
 }
 
+// The same process-wide store the get_form tool writes to.
+function downloadStore(cfg: Config) {
+  return sharedDownloadStore({ ttlMs: cfg.downloadTtlMs, memoryBytes: cfg.downloadMemoryBytes });
+}
+
 async function runHttp(cfg: Config): Promise<void> {
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? "0.0.0.0";
@@ -207,6 +217,11 @@ async function runHttp(cfg: Config): Promise<void> {
 
       if (url.pathname === "/healthz") {
         res.writeHead(200, { "Content-Type": "text/plain" }).end("ok");
+        return;
+      }
+
+      if (url.pathname.startsWith(DOWNLOAD_PATH_PREFIX)) {
+        serveDownload(downloadStore(cfg), req.method ?? "GET", url.pathname, res);
         return;
       }
 
@@ -270,6 +285,9 @@ async function runBrokerHttp(cfg: Config, broker: BrokerConfig): Promise<void> {
     next();
   });
   app.get("/healthz", (_req, res) => { res.type("text").send("ok"); });
+  app.all(`${DOWNLOAD_PATH_PREFIX}*splat`, (req, res) => {
+    serveDownload(downloadStore(cfg), req.method, req.path, res);
+  });
   app.use(brokerRouter(broker));
 
   app.use(express.json({ limit: MAX_REQUEST_BYTES }));

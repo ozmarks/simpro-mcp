@@ -78,6 +78,16 @@ export interface RequestOpts {
   body?: unknown;
   bearer?: string;
   timeoutMs?: number;
+  // Return the body as a Buffer (files such as rendered forms) instead of parsing JSON.
+  binary?: boolean;
+}
+
+// A response body that is a file, not JSON or text. Decoding it as UTF-8 would garble it.
+export function isBinaryContentType(contentType: string | null): boolean {
+  const t = (contentType ?? "").split(";")[0].trim().toLowerCase();
+  if (!t) return false;
+  if (t.startsWith("text/") || t === "application/json" || t.endsWith("+json") || t.endsWith("+xml") || t === "application/xml") return false;
+  return true;
 }
 
 export class SimproClient {
@@ -150,7 +160,7 @@ export class SimproClient {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${await this.ensureToken(opts.bearer)}`,
       "Content-Type": "application/json",
-      Accept: "application/json",
+      Accept: opts.binary ? "*/*" : "application/json",
     };
     const url = this.url(path, opts.query);
 
@@ -185,7 +195,21 @@ export class SimproClient {
         continue;
       }
 
-      const text = await res.text();
+      const raw = Buffer.from(await res.arrayBuffer());
+      const contentType = res.headers.get("content-type");
+      if (res.ok && opts.binary) return { body: raw, headers: res.headers };
+      if (res.ok && isBinaryContentType(contentType)) {
+        return {
+          body: {
+            binaryResponse: true,
+            contentType,
+            bytes: raw.length,
+            note: "This route returns a file, not JSON, so it can't be shown here. For job, quote and invoice forms (viewForm) use get_form.",
+          },
+          headers: res.headers,
+        };
+      }
+      const text = raw.toString("utf8");
       let parsed: unknown = undefined;
       if (text) {
         try {
@@ -224,6 +248,12 @@ export class SimproClient {
   ): Promise<{ body: unknown; resourceId?: string | number }> {
     const { body, headers } = await this.requestRaw(method, path, opts);
     return { body, resourceId: extractResourceId(headers) };
+  }
+
+  // A file route (e.g. viewForm). Returns the bytes and the response headers.
+  async getBinary(path: string, query?: Record<string, unknown>): Promise<{ bytes: Buffer; headers: Headers }> {
+    const { body, headers } = await this.requestRaw("GET", path, { query, binary: true });
+    return { bytes: body as Buffer, headers };
   }
 
   get(path: string, query?: Record<string, unknown>, bearer?: string) {

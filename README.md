@@ -259,6 +259,13 @@ file named by `SIMPRO_ENV_FILE`. Variables already set in the environment take p
 | `SIMPRO_MAX_RESULT_BYTES` | `100000` | Results larger than this are withheld and the agent is told to narrow the request. |
 | `SIMPRO_MAX_UPLOAD_BYTES` | `52428800` | Largest attachment the upload tools accept (50 MB). |
 | `SIMPRO_UPLOAD_MEMORY_BYTES` | `209715200` | Memory all in-progress uploads may use together (200 MB). |
+| `SIMPRO_DOWNLOAD_BASE_URL` | | Proxy mode: public base URL for `get_form`'s one-time download links (e.g. `https://simpro-mcp.example.com`). Broker mode uses `PUBLIC_URL`. Unset, or stdio: forms come back as base64. |
+| `SIMPRO_DOWNLOAD_TTL_SECONDS` | `300` | How long a form download link (and its base64 parts) stays valid. A link also stops working after one download. |
+| `SIMPRO_DOWNLOAD_MEMORY_BYTES` | `104857600` | Memory held forms may use together (100 MB). |
+| `SIMPRO_DOWNLOAD_STORE` | `local` | `r2`: `get_form` uploads the PDF to a private Cloudflare R2 bucket and returns a presigned link, so the client downloads from Cloudflare and the server needs no public route (works behind a gateway, and on stdio). Links can be reused until they expire. |
+| `SIMPRO_R2_ACCOUNT_ID` | | Cloudflare account ID; the endpoint is `https://<id>.r2.cloudflarestorage.com`. `SIMPRO_R2_ENDPOINT` overrides it (e.g. an EU-jurisdiction bucket). |
+| `SIMPRO_R2_BUCKET` | | Private bucket for forms. Add a lifecycle rule deleting `forms/` objects after 1 day as a backstop; the server deletes each one after the TTL. |
+| `SIMPRO_R2_ACCESS_KEY_ID` / `SIMPRO_R2_SECRET_ACCESS_KEY` | | R2 API token with Object Read & Write on that bucket only. |
 | `SIMPRO_VERSION_CHECK` | on | Set to `off` to stop the server checking GitHub for newer releases. |
 | `SIMPRO_STATE_DIR` | see note | Where the stdio token cache, broker seal key and registered clients are kept. The Docker image sets `/data`. Unset outside a container, it's the package root; a `/data` on the host is ignored. |
 
