@@ -7,7 +7,7 @@ WORKDIR /app
 
 # Install ALL deps (incl. devDeps) against the lockfile for a reproducible build.
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 
 # Build inputs only (keeps the layer cache from busting on unrelated changes).
 COPY tsconfig.json ./
@@ -25,7 +25,7 @@ WORKDIR /app
 
 # Production dependencies only.
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
 # Compiled output (includes dist/data/simpro-api-index.json).
 COPY --from=build /app/dist ./dist
