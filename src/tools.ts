@@ -327,11 +327,21 @@ export function pickTemplate<T extends { ID: number; Name: string }>(templates: 
  * `Quote_5761_Some_Street.pdf`: the record type and number, plus a short form of the record's
  * name when there is one. Simpro's own filename is ignored so every type is named the same way.
  */
-export function formFilename(entity: FormEntity, id: number, name?: string | null): string {
+export function formFilename(entity: FormEntity | "statement", id: number, name?: string | null, suffix?: string): string {
   const label = entity[0].toUpperCase() + entity.slice(1);
   let slug = (name ?? "").normalize("NFKD").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
   if (slug.length > 40) slug = slug.slice(0, 40).replace(/_[^_]*$/, "") || slug.slice(0, 40);
-  return `${label}_${id}${slug ? `_${slug}` : ""}.pdf`;
+  const tail = (suffix ?? "").replace(/[^A-Za-z0-9-]+/g, "_").replace(/^_+|_+$/g, "");
+  return `${label}_${id}${slug ? `_${slug}` : ""}${tail ? `_${tail}` : ""}.pdf`;
+}
+
+/** The statement period for a filename: `2026-01-01_to_2026-12-15`, or `to_<end or today>`. */
+export function statementPeriod(startDate?: string, endDate?: string, today = localDate()): string {
+  return `${startDate ? `${startDate}_` : ""}to_${endDate ?? today}`;
+}
+
+function localDate(d = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 export function registerTools(
@@ -822,6 +832,21 @@ export function registerTools(
     return list.filter((t) => t.Type === "pdf" && !seen.has(t.ID) && seen.add(t.ID)).map((t) => ({ ID: t.ID, Name: t.Name }));
   };
 
+  // A customer's display name for a statement filename; undefined if it can't be read.
+  const customerLabel = async (id: number): Promise<string | undefined> => {
+    try {
+      const c = (await client.get(`customers/companies/${id}`, { columns: "ID,CompanyName" })) as { CompanyName?: string };
+      return c?.CompanyName;
+    } catch {
+      try {
+        const c = (await client.get(`customers/individuals/${id}`, { columns: "ID,GivenName,FamilyName" })) as { GivenName?: string; FamilyName?: string };
+        return [c?.GivenName, c?.FamilyName].filter(Boolean).join(" ") || undefined;
+      } catch {
+        return undefined;
+      }
+    }
+  };
+
   register(
     "list_form_templates",
     {
@@ -852,17 +877,20 @@ export function registerTools(
     {
       title: "Get Form (PDF)",
       description:
-        "Download a job, quote or invoice as a PDF from one of its Simpro form templates. " +
+        "Download a job, quote or invoice as a PDF from one of its Simpro form templates, or a customer's statement. " +
         "Call with entity + id: that returns the standard customer PDF (the record type's default template) in one call. " +
         "For a different form, get the record's template IDs with list_form_templates and pass templateId. " +
+        "Statements: entity 'statement' with the customer's ID as id, plus optional startDate/endDate (YYYY-MM-DD; default is everything up to today). Statements have one layout, so no templateId. " +
         "Where the server is set up for it, the reply has a short-lived `url`: download it and save it as `filename`. " +
         "Base64 is only a fallback for when fetching that URL has failed (or the server has no URL, as on a local stdio server): " +
         "it costs one tool call per ~70 KB part, so tell the user before starting it. " +
         "To fall back, call again with the reply's downloadId and part 0, 1, …, decode each part, join them in order and check the sha256. " +
         "Only PDF is available; Word templates also render as PDF.",
       inputSchema: {
-        entity: z.enum(["job", "quote", "invoice"]).optional().describe("Record type (required unless downloadId is given)."),
-        id: z.number().int().positive().optional().describe("Job, quote or invoice ID (required unless downloadId is given)."),
+        entity: z.enum(["job", "quote", "invoice", "statement"]).optional().describe("Record type (required unless downloadId is given). 'statement' is a customer statement."),
+        id: z.number().int().positive().optional().describe("Job, quote or invoice ID, or the customer ID for a statement (required unless downloadId is given)."),
+        startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Statements only: first date of the period (YYYY-MM-DD)."),
+        endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Statements only: last date of the period (YYYY-MM-DD). Default today."),
         templateId: z.number().int().positive().optional().describe("Form template ID from list_form_templates. Omit for the record type's default (standard customer PDF)."),
         delivery: z.enum(["url", "base64"]).optional().describe("'url' (default). 'base64' only after a URL download has failed."),
         downloadId: z.string().min(1).optional().describe("From an earlier get_form reply, to fetch a base64 part after the URL failed."),
@@ -870,10 +898,12 @@ export function registerTools(
       },
       annotations: { title: "Get Form (PDF)", readOnlyHint: true, openWorldHint: true },
     },
-    async ({ entity, id, templateId, delivery, downloadId, part }: {
-      entity?: FormEntity;
+    async ({ entity, id, templateId, startDate, endDate, delivery, downloadId, part }: {
+      entity?: FormEntity | "statement";
       id?: number;
       templateId?: number;
+      startDate?: string;
+      endDate?: string;
       delivery?: "url" | "base64";
       downloadId?: string;
       part?: number;
@@ -900,31 +930,45 @@ export function registerTools(
           return raw(basePart(downloadId, f, part ?? 0));
         }
         if (!entity || !id) return fail(new Error("entity and id are required (or downloadId to continue a base64 download)."));
-        const seg = formSeg(entity);
+        if (entity !== "statement" && (startDate || endDate)) return fail(new Error("startDate/endDate apply only to entity 'statement'."));
+        if (entity === "statement" && templateId !== undefined) return fail(new Error("Statements have one layout; drop templateId."));
+        if (startDate && endDate && startDate > endDate) return fail(new Error("startDate is after endDate."));
 
         let template: { ID: number; Name: string } | undefined;
-        if (templateId === undefined) {
-          const templates = await pdfTemplates(entity, id);
-          const want = cfg.formDefaults?.[entity] ?? DEFAULT_FORM_TEMPLATES[entity];
-          template = pickTemplate(templates, want);
-          if (!template) {
-            return ok({ entity, id, templates, note: `This record has no "${want}" template, so there's no default to use. Pick one of these and call get_form again with templateId.` });
+        let bytes: Buffer, headers: Headers, filename: string;
+        if (entity === "statement") {
+          // No trailing slash: viewForm/ is an "Invalid route" 404, like the job/quote/invoice viewForm routes.
+          const query = { ...(startDate ? { StartDate: startDate } : {}), ...(endDate ? { EndDate: endDate } : {}) };
+          const [pdf, customerName] = await Promise.all([client.getBinary(`customers/${id}/statements/viewForm`, query), customerLabel(id)]);
+          ({ bytes, headers } = pdf);
+          filename = formFilename("statement", id, customerName, statementPeriod(startDate, endDate));
+        } else {
+          const seg = formSeg(entity);
+          if (templateId === undefined) {
+            const templates = await pdfTemplates(entity, id);
+            const want = cfg.formDefaults?.[entity] ?? DEFAULT_FORM_TEMPLATES[entity];
+            template = pickTemplate(templates, want);
+            if (!template) {
+              return ok({ entity, id, templates, note: `This record has no "${want}" template, so there's no default to use. Pick one of these and call get_form again with templateId.` });
+            }
+            templateId = template.ID;
           }
-          templateId = template.ID;
+          // The record's name (jobs and quotes) only labels the filename; a failed lookup doesn't stop the download.
+          const nameP = entity === "invoice"
+            ? Promise.resolve(undefined)
+            : client.get(`${seg}/${id}`, { columns: "ID,Name" }).then((r) => (r as { Name?: string } | undefined)?.Name, () => undefined);
+          const [pdf, recordName] = await Promise.all([client.getBinary(`${seg}/${id}/viewForm/${templateId}`), nameP]);
+          ({ bytes, headers } = pdf);
+          filename = formFilename(entity, id, recordName);
         }
-
-        // The record's name (jobs and quotes) only labels the filename; a failed lookup doesn't stop the download.
-        const nameP = entity === "invoice"
-          ? Promise.resolve(undefined)
-          : client.get(`${seg}/${id}`, { columns: "ID,Name" }).then((r) => (r as { Name?: string } | undefined)?.Name, () => undefined);
-        const [{ bytes, headers }, recordName] = await Promise.all([client.getBinary(`${seg}/${id}/viewForm/${templateId}`), nameP]);
         if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
-          return fail(new Error(`Simpro didn't return a PDF for template ${templateId} (got ${headers.get("content-type") ?? "no content type"}, ${bytes.length} bytes). Check the templateId with list_form_templates.`));
+          const what = entity === "statement" ? `customer ${id}'s statement` : `template ${templateId}`;
+          return fail(new Error(`Simpro didn't return a PDF for ${what} (got ${headers.get("content-type") ?? "no content type"}, ${bytes.length} bytes).${entity === "statement" ? "" : " Check the templateId with list_form_templates."}`));
         }
-        const filename = formFilename(entity, id, recordName);
         const { id: did, file } = downloads.put(filename, "application/pdf", bytes);
         const expiresInSeconds = Math.round(downloads.ttlMs / 1000);
-        const head = { filename, ...(template ? { template } : { templateId }), bytes: bytes.length, sha256: file.sha256 };
+        const which = entity === "statement" ? { period: { startDate: startDate ?? null, endDate: endDate ?? null } } : template ? { template } : { templateId };
+        const head = { filename, ...which, bytes: bytes.length, sha256: file.sha256 };
         const fallback = "Only if downloading the url fails: tell the user, then call get_form with this downloadId and part 0, 1, … for base64.";
 
         if ((delivery ?? "url") === "url" && cfg.r2) {
@@ -942,7 +986,7 @@ export function registerTools(
         }
         return raw({
           ...(delivery === "url" ? { note: "This server has no download URL set up (no R2 store or public URL), so the file comes as base64." } : {}),
-          ...(template ? { template } : { templateId }),
+          ...which,
           expiresInSeconds,
           ...basePart(did, file, 0),
         });

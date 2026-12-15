@@ -13,7 +13,7 @@ import {
   serveDownload,
   DOWNLOAD_PATH_PREFIX,
 } from "../src/downloads.js";
-import { formFilename, pickTemplate } from "../src/tools.js";
+import { formFilename, pickTemplate, statementPeriod } from "../src/tools.js";
 import { isBinaryContentType } from "../src/simproClient.js";
 
 const pdf = (n: number) => Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(n, 7)]);
@@ -70,6 +70,14 @@ test("formFilename is Type_Number, plus a short safe form of the record name", (
   assert.equal(formFilename("job", 7, null), "Job_7.pdf");
   const long = formFilename("quote", 1, "Alpha Bravo Charlie Delta Echo Foxtrot Golf Hotel");
   assert.equal(long, "Quote_1_Alpha_Bravo_Charlie_Delta_Echo_Foxtrot.pdf");
+});
+
+test("statement filenames carry the customer and the period", () => {
+  assert.equal(statementPeriod(undefined, undefined, "2026-12-15"), "to_2026-12-15");
+  assert.equal(statementPeriod("2026-01-01", "2026-06-30"), "2026-01-01_to_2026-06-30");
+  assert.equal(statementPeriod(undefined, "2026-06-30"), "to_2026-06-30");
+  assert.equal(formFilename("statement", 12, "Example Pty Ltd", "2026-01-01_to_2026-06-30"), "Statement_12_Example_Pty_Ltd_2026-01-01_to_2026-06-30.pdf");
+  assert.equal(formFilename("statement", 12, undefined, "to_2026-12-15"), "Statement_12_to_2026-12-15.pdf");
 });
 
 test("pickTemplate matches a name case-insensitively, or an ID", () => {

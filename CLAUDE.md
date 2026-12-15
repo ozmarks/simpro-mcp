@@ -198,6 +198,10 @@ These are non-obvious and were verified live; the code comments hold the full de
   List templates at `…/{id}/formTemplates/`. Word templates also come back as PDF (no query param or `Accept` changes it).
   Each render differs by a few bytes, so `get_form` fetches once and serves URL and base64 parts from that copy.
   Template names carry a format suffix ("Quote - Description (PDF)"); `pickTemplate` ignores it when matching the defaults.
+- **Customer statements are a template-less `viewForm`.** `GET customers/{id}/statements/viewForm` (no trailing slash; `viewForm/` 404s)
+  returns the PDF directly; optional `StartDate`/`EndDate` (YYYY-MM-DD, bad dates 422). There's no `formTemplates` route for it.
+  `customers/{id}/statements/invoices/` (trailing slash required) lists the statement's invoices as JSON. `…/statements/paymentLink/`
+  503s "online payment is not enabled" unless Simpro's online payments are set up.
 - **`oneOff` sell price**: write `SellPriceExDiscount` (number) or
   `EstimatedCost`+`Markup`; never POST `SellPrice: { ExTax }` (that's the read shape →
   422). See `ITEM_TYPES.oneOff.createHint`.
