@@ -1157,23 +1157,44 @@ export function registerTools(
     {
       title: "Customer Aged Receivables",
       description:
-        "Aged receivables for one customer: unpaid invoices bucketed into current / 1-30 / 31-60 / 61-90 / 90+ days " +
-        "overdue, with the outstanding balance per bucket and total. Uses each invoice's due date and balance directly.",
+        "Aged receivables: unpaid invoices bucketed into current / 1-30 / 31-60 / 61-90 / 90+ days overdue, with the outstanding " +
+        "balance per bucket and total, from each invoice's due date and balance. With customerID: that customer, invoice by invoice. " +
+        "Without: every customer with an unpaid balance (the whole ledger in one call), most overdue first, with company totals; " +
+        "narrow it with minDaysOverdue / minOverdue, and add each customer's invoices with includeInvoices. " +
+        "Nothing is rendered: for a customer's statement PDF use get_form with entity 'statement'.",
       inputSchema: {
-        customerID: z.number().int().positive().describe("Customer ID."),
+        customerID: z.number().int().positive().optional().describe("One customer. Omit for every customer with an unpaid balance."),
         asOf: z.string().optional().describe("Reference date YYYY-MM-DD (defaults to today)."),
+        minDaysOverdue: z.number().int().min(0).optional().describe("All customers only: keep customers whose oldest unpaid invoice is at least this many days past due (1 = anything overdue). Default 0: everyone with a balance."),
+        minOverdue: z.number().min(0).optional().describe("All customers only: keep customers owing at least this much overdue (past due) in total."),
+        includeInvoices: z.boolean().optional().describe("All customers only: add each customer's unpaid invoices (ID, dueDate, daysOverdue, balance, bucket)."),
       },
       annotations: { title: "Customer Aged Receivables", readOnlyHint: true },
     },
-    async ({ customerID, asOf }) => {
+    async ({ customerID, asOf, minDaysOverdue, minOverdue, includeInvoices }: {
+      customerID?: number;
+      asOf?: string;
+      minDaysOverdue?: number;
+      minOverdue?: number;
+      includeInvoices?: boolean;
+    }) => {
       try {
+        if (asOf && !isIsoDate(asOf)) return fail(new Error(`asOf must be YYYY-MM-DD (got "${asOf}").`));
+        const fields = ["ID", "DateIssued", "PaymentTerms.DueDate", "PaymentTerms.Days", "Total.BalanceDue"];
+        if (customerID) {
+          if (minDaysOverdue !== undefined || minOverdue !== undefined || includeInvoices !== undefined) {
+            return fail(new Error("minDaysOverdue, minOverdue and includeInvoices apply only without customerID."));
+          }
+          const { rows } = await fetchProjected(client, "invoices/", fields, { filters: { "Customer.ID": customerID, IsPaid: false }, allPages: true });
+          return ok(ageReceivables(rows, asOf, customerID));
+        }
         const { rows } = await fetchProjected(
           client,
           "invoices/",
-          ["ID", "DateIssued", "PaymentTerms.DueDate", "PaymentTerms.Days", "Total.BalanceDue"],
-          { filters: { "Customer.ID": customerID, IsPaid: false }, allPages: true },
+          [...fields, "Customer.ID", "Customer.CompanyName", "Customer.GivenName", "Customer.FamilyName"],
+          { filters: { IsPaid: false }, allPages: true, pageSize: 250 },
         );
-        return ok(ageReceivables(rows, asOf, customerID));
+        return ok(ageLedger(rows, asOf, { minDaysOverdue: minDaysOverdue ?? 0, minOverdue: minOverdue ?? 0, includeInvoices: includeInvoices ?? false }));
       } catch (e) {
         return fail(e);
       }
@@ -1941,6 +1962,62 @@ function invoiceDueDate(inv: Record<string, any>): string | undefined {
     }
   }
   return issued ? String(issued) : undefined;
+}
+
+/**
+ * Company-wide aged receivables: ageReceivables per customer, filtered, most overdue first, with
+ * company totals. Customer names come from the invoice rows, so this needs no per-customer reads.
+ */
+export function ageLedger(
+  rows: Array<Record<string, any>>,
+  asOf: string | undefined,
+  opts: { minDaysOverdue: number; minOverdue: number; includeInvoices: boolean },
+) {
+  const byCustomer = new Map<number, Array<Record<string, any>>>();
+  for (const r of rows) {
+    const id = Number(r.Customer?.ID);
+    if (!id) continue;
+    (byCustomer.get(id) ?? byCustomer.set(id, []).get(id)!).push(r);
+  }
+  const customers: Array<Record<string, unknown> & { overdue: number; oldestDaysOverdue: number; totalOutstanding: number }> = [];
+  let today = asOf ?? new Date().toISOString().slice(0, 10);
+  for (const [customerID, invs] of byCustomer) {
+    const aged = ageReceivables(invs, asOf, customerID);
+    today = aged.asOf;
+    if (aged.invoices.length === 0) continue; // every invoice had a zero balance
+    const overdue = round2(AGE_BUCKETS.filter((b) => b !== "current").reduce((t, b) => t + aged.buckets[b].balance, 0));
+    const oldestDaysOverdue = Math.max(0, ...aged.invoices.map((i) => Number(i.daysOverdue) || 0));
+    if (oldestDaysOverdue < opts.minDaysOverdue || overdue < opts.minOverdue) continue;
+    const c = invs[0].Customer ?? {};
+    const name = (c.CompanyName || [c.GivenName, c.FamilyName].filter(Boolean).join(" ")).trim() || null;
+    const buckets: Record<string, number> = {};
+    for (const b of AGE_BUCKETS) if (aged.buckets[b].balance !== 0) buckets[b] = aged.buckets[b].balance;
+    customers.push({
+      customerID,
+      name,
+      totalOutstanding: aged.totalOutstanding,
+      overdue,
+      oldestDaysOverdue,
+      invoicesOverdue: aged.invoices.filter((i) => (Number(i.daysOverdue) || 0) > 0).length,
+      buckets,
+      ...(opts.includeInvoices ? { invoices: aged.invoices } : {}),
+    });
+  }
+  customers.sort((a, b) => b.overdue - a.overdue || b.oldestDaysOverdue - a.oldestDaysOverdue || b.totalOutstanding - a.totalOutstanding);
+  const totals: Record<string, number> = {};
+  for (const b of AGE_BUCKETS) totals[b] = round2(customers.reduce((t, c) => t + ((c.buckets as Record<string, number>)[b] ?? 0), 0));
+  return {
+    asOf: today,
+    filter: { minDaysOverdue: opts.minDaysOverdue, minOverdue: opts.minOverdue },
+    summary: {
+      customers: customers.length,
+      customersOverdue: customers.filter((c) => c.overdue > 0).length,
+      totalOutstanding: round2(customers.reduce((t, c) => t + c.totalOutstanding, 0)),
+      totalOverdue: round2(customers.reduce((t, c) => t + c.overdue, 0)),
+      buckets: totals,
+    },
+    customers,
+  };
 }
 
 function ageReceivables(rows: Array<Record<string, any>>, asOf: string | undefined, customerID: number) {
