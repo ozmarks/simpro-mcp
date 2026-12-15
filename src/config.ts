@@ -50,6 +50,8 @@ export interface Config {
   downloadMemoryBytes: number;
   // SIMPRO_DOWNLOAD_STORE=r2: forms go to a private R2 bucket and come back as presigned URLs.
   r2?: R2Config;
+  // get_form's default template per record type (name or ID); unset types use DEFAULT_FORM_TEMPLATES.
+  formDefaults?: Partial<Record<"job" | "quote" | "invoice", string>>;
   version: string;
   versionCheckUrl: string;
   versionCheckEnabled: boolean;
@@ -266,6 +268,11 @@ export function loadConfig(): Config {
     downloadTtlMs: intEnv("SIMPRO_DOWNLOAD_TTL_SECONDS", 300) * 1000,
     downloadMemoryBytes: intEnv("SIMPRO_DOWNLOAD_MEMORY_BYTES", 100 * 1024 * 1024),
     r2: loadR2Config(),
+    formDefaults: {
+      job: process.env.SIMPRO_FORM_DEFAULT_JOB || undefined,
+      quote: process.env.SIMPRO_FORM_DEFAULT_QUOTE || undefined,
+      invoice: process.env.SIMPRO_FORM_DEFAULT_INVOICE || undefined,
+    },
     version: readPackageVersion(),
     versionCheckUrl: process.env.SIMPRO_VERSION_CHECK_URL || DEFAULT_VERSION_CHECK_URL,
     versionCheckEnabled: (process.env.SIMPRO_VERSION_CHECK ?? "").trim().toLowerCase() !== "off",

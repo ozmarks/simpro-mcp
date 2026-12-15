@@ -303,20 +303,35 @@ export const SERVER_INSTRUCTIONS = [
 
 // Filename from Simpro's Content-Disposition, reduced to characters that are safe in a shell
 // command and on every filesystem; falls back to a name built from the record.
-export function formFilename(disposition: string | null, entity: string, id: number, templateId: number): string {
-  const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition ?? "");
-  let name = m ? decodeURIComponentSafe(m[1]) : "";
-  name = name.replace(/[^A-Za-z0-9._ -]/g, "_").replace(/^[.\s]+/, "").trim();
-  if (!name.toLowerCase().endsWith(".pdf")) name = name ? `${name}.pdf` : "";
-  return name || `${entity}_${id}_form_${templateId}.pdf`;
+export type FormEntity = "job" | "quote" | "invoice";
+
+// Simpro's standard customer-facing templates; SIMPRO_FORM_DEFAULT_{JOB,QUOTE,INVOICE} override them.
+export const DEFAULT_FORM_TEMPLATES: Record<FormEntity, string> = {
+  job: "Job - Description",
+  quote: "Quote - Description",
+  invoice: "Description",
+};
+
+/**
+ * The template matching `want` (an ID, or a name compared case-insensitively), if the record has it.
+ * Simpro appends the format to names ("Quote - Description (PDF)"), so a trailing "(…)" is ignored.
+ */
+export function pickTemplate<T extends { ID: number; Name: string }>(templates: T[], want: string): T | undefined {
+  const norm = (n: string) => n.trim().replace(/\s*\((pdf|docx?|csv)\)$/i, "").trim().toLowerCase();
+  const w = want.trim();
+  if (/^\d+$/.test(w)) return templates.find((t) => t.ID === Number(w));
+  return templates.find((t) => norm(t.Name) === norm(w));
 }
 
-function decodeURIComponentSafe(s: string): string {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
-  }
+/**
+ * `Quote_5761_Some_Street.pdf`: the record type and number, plus a short form of the record's
+ * name when there is one. Simpro's own filename is ignored so every type is named the same way.
+ */
+export function formFilename(entity: FormEntity, id: number, name?: string | null): string {
+  const label = entity[0].toUpperCase() + entity.slice(1);
+  let slug = (name ?? "").normalize("NFKD").replace(/[^A-Za-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+  if (slug.length > 40) slug = slug.slice(0, 40).replace(/_[^_]*$/, "") || slug.slice(0, 40);
+  return `${label}_${id}${slug ? `_${slug}` : ""}.pdf`;
 }
 
 export function registerTools(
@@ -804,25 +819,30 @@ export function registerTools(
     {
       title: "Get Form (PDF)",
       description:
-        "Download a job, quote or invoice as a PDF rendered from one of its Simpro form templates. " +
-        "Step 1: call with entity + id only to list the record's PDF form templates (ID, Name). " +
-        "Step 2: call with entity + id + templateId. Where the server is set up for it, this returns a short-lived `url` (and a ready `curl` command): fetch it and save the file. " +
-        "If you can't reach that URL, or delivery is 'base64' (always so on a local stdio server), the file comes back as base64 parts: part 0 in this reply, then call again with downloadId + part for each remaining part, decode each and join them in order, and check the sha256. " +
-        "Only PDF is available here; Word templates also render as PDF.",
+        "Download a job, quote or invoice as a PDF from one of its Simpro form templates. " +
+        "Call with entity + id: that returns the standard customer PDF (the record type's default template) in one call. " +
+        "Pass templateId for a different template, or listTemplates: true to see the record's templates (ID, Name). " +
+        "Where the server is set up for it, the reply has a short-lived `url`: download it and save it as `filename`. " +
+        "Base64 is only a fallback for when fetching that URL has failed (or the server has no URL, as on a local stdio server): " +
+        "it costs one tool call per ~70 KB part, so tell the user before starting it. " +
+        "To fall back, call again with the reply's downloadId and part 0, 1, …, decode each part, join them in order and check the sha256. " +
+        "Only PDF is available; Word templates also render as PDF.",
       inputSchema: {
         entity: z.enum(["job", "quote", "invoice"]).optional().describe("Record type (required unless downloadId is given)."),
         id: z.number().int().positive().optional().describe("Job, quote or invoice ID (required unless downloadId is given)."),
-        templateId: z.number().int().positive().optional().describe("Form template ID from step 1. Omit to list the templates."),
-        delivery: z.enum(["url", "base64"]).optional().describe("'url' (default where the server can host one) or 'base64'."),
-        downloadId: z.string().min(1).optional().describe("From an earlier get_form reply, to fetch a further base64 part."),
+        templateId: z.number().int().positive().optional().describe("Form template ID. Omit for the record type's default (standard customer PDF)."),
+        listTemplates: z.boolean().optional().describe("true: only list the record's PDF templates, don't render one."),
+        delivery: z.enum(["url", "base64"]).optional().describe("'url' (default). 'base64' only after a URL download has failed."),
+        downloadId: z.string().min(1).optional().describe("From an earlier get_form reply, to fetch a base64 part after the URL failed."),
         part: z.number().int().min(0).optional().describe("0-based base64 part to fetch with downloadId."),
       },
       annotations: { title: "Get Form (PDF)", readOnlyHint: true, openWorldHint: true },
     },
-    async ({ entity, id, templateId, delivery, downloadId, part }: {
-      entity?: "job" | "quote" | "invoice";
+    async ({ entity, id, templateId, listTemplates, delivery, downloadId, part }: {
+      entity?: FormEntity;
       id?: number;
       templateId?: number;
+      listTemplates?: boolean;
       delivery?: "url" | "base64";
       downloadId?: string;
       part?: number;
@@ -845,28 +865,40 @@ export function registerTools(
       try {
         if (downloadId) {
           const f = downloads.get(downloadId);
-          if (!f) return fail(new Error("That download has expired or was already fetched by URL. Call get_form with templateId again."));
+          if (!f) return fail(new Error("That download has expired or was already fetched by URL. Call get_form again for a fresh one."));
           return raw(basePart(downloadId, f, part ?? 0));
         }
         if (!entity || !id) return fail(new Error("entity and id are required (or downloadId to continue a base64 download)."));
         const seg = entity === "job" ? "jobs" : entity === "quote" ? "quotes" : "invoices";
 
-        if (templateId === undefined) {
+        let template: { ID: number; Name: string } | undefined;
+        if (templateId === undefined || listTemplates) {
           const list = (await client.getAllPages(`${seg}/${id}/formTemplates/`)) as Array<{ ID: number; Name: string; Type: string }>;
           const seen = new Set<number>();
           const templates = list.filter((t) => t.Type === "pdf" && !seen.has(t.ID) && seen.add(t.ID)).map((t) => ({ ID: t.ID, Name: t.Name }));
-          return ok({ entity, id, templates, next: "Call get_form again with templateId." });
+          if (listTemplates) return ok({ entity, id, templates, next: "Call get_form with templateId to render one." });
+          const want = cfg.formDefaults?.[entity] ?? DEFAULT_FORM_TEMPLATES[entity];
+          template = pickTemplate(templates, want);
+          if (!template) {
+            return ok({ entity, id, templates, note: `This record has no "${want}" template, so there's no default to use. Pick one and call again with templateId.` });
+          }
+          templateId = template.ID;
         }
 
-        const { bytes, headers } = await client.getBinary(`${seg}/${id}/viewForm/${templateId}`);
+        // The record's name (jobs and quotes) only labels the filename; a failed lookup doesn't stop the download.
+        const nameP = entity === "invoice"
+          ? Promise.resolve(undefined)
+          : client.get(`${seg}/${id}`, { columns: "ID,Name" }).then((r) => (r as { Name?: string } | undefined)?.Name, () => undefined);
+        const [{ bytes, headers }, recordName] = await Promise.all([client.getBinary(`${seg}/${id}/viewForm/${templateId}`), nameP]);
         if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
-          return fail(new Error(`Simpro didn't return a PDF for template ${templateId} (got ${headers.get("content-type") ?? "no content type"}, ${bytes.length} bytes). Check the templateId with step 1.`));
+          return fail(new Error(`Simpro didn't return a PDF for template ${templateId} (got ${headers.get("content-type") ?? "no content type"}, ${bytes.length} bytes). Check the templateId with listTemplates.`));
         }
-        const filename = formFilename(headers.get("content-disposition"), entity, id, templateId);
+        const filename = formFilename(entity, id, recordName);
         const { id: did, file } = downloads.put(filename, "application/pdf", bytes);
         const expiresInSeconds = Math.round(downloads.ttlMs / 1000);
+        const head = { filename, ...(template ? { template } : { templateId }), bytes: bytes.length, sha256: file.sha256 };
+        const fallback = "Only if downloading the url fails: tell the user, then call get_form with this downloadId and part 0, 1, … for base64.";
 
-        const fallback = "If the URL can't be reached from where you are, call get_form with this downloadId and part 0, 1, … to get the file as base64 instead.";
         if ((delivery ?? "url") === "url" && cfg.r2) {
           // Presigned R2 link: the client downloads from Cloudflare, not from this server.
           const r2 = sharedR2Store(cfg.r2);
@@ -874,34 +906,15 @@ export function registerTools(
           await r2.put(key, bytes, "application/pdf", filename);
           const url = await r2.presignGet(key, expiresInSeconds);
           setTimeout(() => r2.delete(key).catch((e) => console.error(`R2 cleanup of a form failed: ${e}`)), downloads.ttlMs + 60_000).unref();
-          return raw({
-            filename,
-            bytes: bytes.length,
-            sha256: file.sha256,
-            url,
-            curl: `curl -fsS -o '${filename}' '${url}'`,
-            expiresInSeconds,
-            oneTime: false,
-            downloadId: did,
-            fallback,
-          });
+          return raw({ ...head, url, expiresInSeconds, oneTime: false, downloadId: did, fallback });
         }
         if ((delivery ?? "url") === "url" && cfg.downloadBaseUrl) {
           const url = `${cfg.downloadBaseUrl}${DOWNLOAD_PATH_PREFIX}${did}`;
-          return raw({
-            filename,
-            bytes: bytes.length,
-            sha256: file.sha256,
-            url,
-            curl: `curl -fsS -o '${filename}' '${url}'`,
-            expiresInSeconds,
-            oneTime: true,
-            downloadId: did,
-            fallback,
-          });
+          return raw({ ...head, url, expiresInSeconds, oneTime: true, downloadId: did, fallback });
         }
         return raw({
           ...(delivery === "url" ? { note: "This server has no download URL set up (no R2 store or public URL), so the file comes as base64." } : {}),
+          ...(template ? { template } : { templateId }),
           expiresInSeconds,
           ...basePart(did, file, 0),
         });

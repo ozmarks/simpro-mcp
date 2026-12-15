@@ -263,6 +263,7 @@ file named by `SIMPRO_ENV_FILE`. Variables already set in the environment take p
 | `SIMPRO_DOWNLOAD_TTL_SECONDS` | `300` | How long a form download link (and its base64 parts) stays valid. A link also stops working after one download. |
 | `SIMPRO_DOWNLOAD_MEMORY_BYTES` | `104857600` | Memory held forms may use together (100 MB). |
 | `SIMPRO_DOWNLOAD_STORE` | `local` | `r2`: `get_form` uploads the PDF to a private Cloudflare R2 bucket and returns a presigned link, so the client downloads from Cloudflare and the server needs no public route (works behind a gateway, and on stdio). Links can be reused until they expire. |
+| `SIMPRO_FORM_DEFAULT_JOB` / `_QUOTE` / `_INVOICE` | `Job - Description` / `Quote - Description` / `Description` | Template `get_form` renders when no `templateId` is given: a template name (case-insensitive, Simpro's "(PDF)" suffix optional) or numeric ID. |
 | `SIMPRO_R2_ACCOUNT_ID` | | Cloudflare account ID; the endpoint is `https://<id>.r2.cloudflarestorage.com`. `SIMPRO_R2_ENDPOINT` overrides it (e.g. an EU-jurisdiction bucket). |
 | `SIMPRO_R2_BUCKET` | | Private bucket for forms. Add a lifecycle rule deleting `forms/` objects after 1 day as a backstop; the server deletes each one after the TTL. |
 | `SIMPRO_R2_ACCESS_KEY_ID` / `SIMPRO_R2_SECRET_ACCESS_KEY` | | R2 API token with Object Read & Write on that bucket only. |

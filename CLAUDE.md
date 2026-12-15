@@ -197,6 +197,7 @@ These are non-obvious and were verified live; the code comments hold the full de
   raw PDF (`application/pdf`, `Content-Disposition` filename), not JSON or base64; the index's `{FileName, MimeType}` is wrong.
   List templates at `…/{id}/formTemplates/`. Word templates also come back as PDF (no query param or `Accept` changes it).
   Each render differs by a few bytes, so `get_form` fetches once and serves URL and base64 parts from that copy.
+  Template names carry a format suffix ("Quote - Description (PDF)"); `pickTemplate` ignores it when matching the defaults.
 - **`oneOff` sell price**: write `SellPriceExDiscount` (number) or
   `EstimatedCost`+`Markup`; never POST `SellPrice: { ExTax }` (that's the read shape →
   422). See `ITEM_TYPES.oneOff.createHint`.

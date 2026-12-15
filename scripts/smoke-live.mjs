@@ -91,7 +91,7 @@ async function runChecks(label, call) {
   // support base64; the URL path needs SIMPRO_DOWNLOAD_BASE_URL and is covered by unit tests).
   const jobs = parsed((await call("tools/call", { name: "find_work", arguments: { entity: "job", pageSize: 1, orderby: ["-ID"] } })).result);
   const jobId = jobs?.rows?.[0]?.ID;
-  const tl = parsed((await call("tools/call", { name: "get_form", arguments: { entity: "job", id: jobId } })).result);
+  const tl = parsed((await call("tools/call", { name: "get_form", arguments: { entity: "job", id: jobId, listTemplates: true } })).result);
   const tid = tl?.templates?.[0]?.ID;
   if (!tid) fail(`${label} get_form templates`, `no PDF templates for job ${jobId}`);
   else {

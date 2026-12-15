@@ -13,7 +13,7 @@ import {
   serveDownload,
   DOWNLOAD_PATH_PREFIX,
 } from "../src/downloads.js";
-import { formFilename } from "../src/tools.js";
+import { formFilename, pickTemplate } from "../src/tools.js";
 import { isBinaryContentType } from "../src/simproClient.js";
 
 const pdf = (n: number) => Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(n, 7)]);
@@ -62,11 +62,22 @@ test("contentDisposition keeps the header ASCII and carries the UTF-8 name", () 
   assert.ok(!/[^\x20-\x7e]/.test(h));
 });
 
-test("formFilename uses Simpro's name, made shell- and filesystem-safe", () => {
-  assert.equal(formFilename('inline; filename="Job_1234_Job_No_1234.pdf"', "job", 1234, 5), "Job_1234_Job_No_1234.pdf");
-  assert.equal(formFilename(`inline; filename="it's $(x).pdf"`, "job", 1, 2), "it_s __x_.pdf");
-  assert.equal(formFilename('inline; filename="../../x"', "job", 1, 2), "_.._x.pdf");
-  assert.equal(formFilename(null, "invoice", 42, 7), "invoice_42_form_7.pdf");
+test("formFilename is Type_Number, plus a short safe form of the record name", () => {
+  assert.equal(formFilename("invoice", 42), "Invoice_42.pdf");
+  assert.equal(formFilename("quote", 1234, "Smith St, Example"), "Quote_1234_Smith_St_Example.pdf");
+  assert.equal(formFilename("job", 7, "it's $(rm -rf) ../../x"), "Job_7_it_s_rm_rf_x.pdf");
+  assert.equal(formFilename("job", 7, "  "), "Job_7.pdf");
+  assert.equal(formFilename("job", 7, null), "Job_7.pdf");
+  const long = formFilename("quote", 1, "Alpha Bravo Charlie Delta Echo Foxtrot Golf Hotel");
+  assert.equal(long, "Quote_1_Alpha_Bravo_Charlie_Delta_Echo_Foxtrot.pdf");
+});
+
+test("pickTemplate matches a name case-insensitively, or an ID", () => {
+  const ts = [{ ID: 3, Name: "Quote - Itemised (PDF)" }, { ID: 9, Name: "Quote - Description (PDF)" }, { ID: 4, Name: "Description w/ Total (PDF)" }];
+  assert.equal(pickTemplate(ts, "quote - description")?.ID, 9);
+  assert.equal(pickTemplate(ts, "Quote - Description (PDF)")?.ID, 9);
+  assert.equal(pickTemplate(ts, "3")?.ID, 3);
+  assert.equal(pickTemplate(ts, "Description"), undefined);
 });
 
 test("isBinaryContentType flags files but not JSON or text", () => {
