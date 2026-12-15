@@ -27,7 +27,7 @@ if (!key) {
 }
 
 const PROTOCOL = "2025-06-18";
-const EXPECTED_TOOLS = 29;
+const EXPECTED_TOOLS = 30;
 let failures = 0;
 const pass = (name, detail = "") => console.log(`ok   ${name}${detail ? ` — ${detail}` : ""}`);
 const fail = (name, detail) => {
@@ -91,11 +91,11 @@ async function runChecks(label, call) {
   // support base64; the URL path needs SIMPRO_DOWNLOAD_BASE_URL and is covered by unit tests).
   const jobs = parsed((await call("tools/call", { name: "find_work", arguments: { entity: "job", pageSize: 1, orderby: ["-ID"] } })).result);
   const jobId = jobs?.rows?.[0]?.ID;
-  const tl = parsed((await call("tools/call", { name: "get_form", arguments: { entity: "job", id: jobId, listTemplates: true } })).result);
+  const tl = parsed((await call("tools/call", { name: "list_form_templates", arguments: { entity: "job", id: jobId } })).result);
   const tid = tl?.templates?.[0]?.ID;
-  if (!tid) fail(`${label} get_form templates`, `no PDF templates for job ${jobId}`);
+  if (!tid) fail(`${label} list_form_templates`, `no PDF templates for job ${jobId}`);
   else {
-    pass(`${label} get_form templates`, `${tl.templates.length} PDF templates`);
+    pass(`${label} list_form_templates`, `${tl.templates.length} PDF templates`);
     const f = parsed((await call("tools/call", { name: "get_form", arguments: { entity: "job", id: jobId, templateId: tid, delivery: "base64" } })).result);
     const head = f?.base64 ? Buffer.from(f.base64, "base64").subarray(0, 5).toString("latin1") : "";
     head === "%PDF-" ? pass(`${label} get_form base64`, `${f.bytes} bytes in ${f.parts} part(s)`) : fail(`${label} get_form base64`, JSON.stringify(f ?? {}).slice(0, 300));

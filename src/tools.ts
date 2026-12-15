@@ -814,6 +814,39 @@ export function registerTools(
     }),
   );
 
+  const formSeg = (entity: FormEntity) => (entity === "job" ? "jobs" : entity === "quote" ? "quotes" : "invoices");
+  // A record's PDF templates, deduplicated (Simpro lists a template once per format it offers).
+  const pdfTemplates = async (entity: FormEntity, id: number) => {
+    const list = (await client.getAllPages(`${formSeg(entity)}/${id}/formTemplates/`)) as Array<{ ID: number; Name: string; Type: string }>;
+    const seen = new Set<number>();
+    return list.filter((t) => t.Type === "pdf" && !seen.has(t.ID) && seen.add(t.ID)).map((t) => ({ ID: t.ID, Name: t.Name }));
+  };
+
+  register(
+    "list_form_templates",
+    {
+      title: "List Form Templates",
+      description:
+        "List the PDF form templates (ID, Name) a job, quote or invoice can be rendered with, and which one get_form uses by default. " +
+        "Only needed for a form other than the standard customer PDF: pass the chosen ID to get_form as templateId.",
+      inputSchema: {
+        entity: z.enum(["job", "quote", "invoice"]).describe("Record type."),
+        id: z.number().int().positive().describe("Job, quote or invoice ID."),
+      },
+      annotations: { title: "List Form Templates", readOnlyHint: true, openWorldHint: true },
+    },
+    async ({ entity, id }: { entity: FormEntity; id: number }) => {
+      try {
+        const templates = await pdfTemplates(entity, id);
+        const want = cfg.formDefaults?.[entity] ?? DEFAULT_FORM_TEMPLATES[entity];
+        const def = pickTemplate(templates, want);
+        return ok({ entity, id, defaultTemplate: def ?? null, templates, next: "Call get_form with entity, id and templateId to render one." });
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
   register(
     "get_form",
     {
@@ -821,7 +854,7 @@ export function registerTools(
       description:
         "Download a job, quote or invoice as a PDF from one of its Simpro form templates. " +
         "Call with entity + id: that returns the standard customer PDF (the record type's default template) in one call. " +
-        "Pass templateId for a different template, or listTemplates: true to see the record's templates (ID, Name). " +
+        "For a different form, get the record's template IDs with list_form_templates and pass templateId. " +
         "Where the server is set up for it, the reply has a short-lived `url`: download it and save it as `filename`. " +
         "Base64 is only a fallback for when fetching that URL has failed (or the server has no URL, as on a local stdio server): " +
         "it costs one tool call per ~70 KB part, so tell the user before starting it. " +
@@ -830,19 +863,17 @@ export function registerTools(
       inputSchema: {
         entity: z.enum(["job", "quote", "invoice"]).optional().describe("Record type (required unless downloadId is given)."),
         id: z.number().int().positive().optional().describe("Job, quote or invoice ID (required unless downloadId is given)."),
-        templateId: z.number().int().positive().optional().describe("Form template ID. Omit for the record type's default (standard customer PDF)."),
-        listTemplates: z.boolean().optional().describe("true: only list the record's PDF templates, don't render one."),
+        templateId: z.number().int().positive().optional().describe("Form template ID from list_form_templates. Omit for the record type's default (standard customer PDF)."),
         delivery: z.enum(["url", "base64"]).optional().describe("'url' (default). 'base64' only after a URL download has failed."),
         downloadId: z.string().min(1).optional().describe("From an earlier get_form reply, to fetch a base64 part after the URL failed."),
         part: z.number().int().min(0).optional().describe("0-based base64 part to fetch with downloadId."),
       },
       annotations: { title: "Get Form (PDF)", readOnlyHint: true, openWorldHint: true },
     },
-    async ({ entity, id, templateId, listTemplates, delivery, downloadId, part }: {
+    async ({ entity, id, templateId, delivery, downloadId, part }: {
       entity?: FormEntity;
       id?: number;
       templateId?: number;
-      listTemplates?: boolean;
       delivery?: "url" | "base64";
       downloadId?: string;
       part?: number;
@@ -869,18 +900,15 @@ export function registerTools(
           return raw(basePart(downloadId, f, part ?? 0));
         }
         if (!entity || !id) return fail(new Error("entity and id are required (or downloadId to continue a base64 download)."));
-        const seg = entity === "job" ? "jobs" : entity === "quote" ? "quotes" : "invoices";
+        const seg = formSeg(entity);
 
         let template: { ID: number; Name: string } | undefined;
-        if (templateId === undefined || listTemplates) {
-          const list = (await client.getAllPages(`${seg}/${id}/formTemplates/`)) as Array<{ ID: number; Name: string; Type: string }>;
-          const seen = new Set<number>();
-          const templates = list.filter((t) => t.Type === "pdf" && !seen.has(t.ID) && seen.add(t.ID)).map((t) => ({ ID: t.ID, Name: t.Name }));
-          if (listTemplates) return ok({ entity, id, templates, next: "Call get_form with templateId to render one." });
+        if (templateId === undefined) {
+          const templates = await pdfTemplates(entity, id);
           const want = cfg.formDefaults?.[entity] ?? DEFAULT_FORM_TEMPLATES[entity];
           template = pickTemplate(templates, want);
           if (!template) {
-            return ok({ entity, id, templates, note: `This record has no "${want}" template, so there's no default to use. Pick one and call again with templateId.` });
+            return ok({ entity, id, templates, note: `This record has no "${want}" template, so there's no default to use. Pick one of these and call get_form again with templateId.` });
           }
           templateId = template.ID;
         }
@@ -891,7 +919,7 @@ export function registerTools(
           : client.get(`${seg}/${id}`, { columns: "ID,Name" }).then((r) => (r as { Name?: string } | undefined)?.Name, () => undefined);
         const [{ bytes, headers }, recordName] = await Promise.all([client.getBinary(`${seg}/${id}/viewForm/${templateId}`), nameP]);
         if (bytes.subarray(0, 5).toString("latin1") !== "%PDF-") {
-          return fail(new Error(`Simpro didn't return a PDF for template ${templateId} (got ${headers.get("content-type") ?? "no content type"}, ${bytes.length} bytes). Check the templateId with listTemplates.`));
+          return fail(new Error(`Simpro didn't return a PDF for template ${templateId} (got ${headers.get("content-type") ?? "no content type"}, ${bytes.length} bytes). Check the templateId with list_form_templates.`));
         }
         const filename = formFilename(entity, id, recordName);
         const { id: did, file } = downloads.put(filename, "application/pdf", bytes);
